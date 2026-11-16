@@ -277,6 +277,8 @@ tbody tr:last-child td { border-bottom: 0; }
 .automation-tool-actions, .device-page-actions { display: flex; flex-wrap: wrap; justify-content: flex-end; align-items: center; gap: 8px; }
 .launcher-label, .automation-tool-list .table-device { min-width: 0; }
 .launcher-path { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.game-update, .game-update-details { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
+.game-update .device-start-error { flex-basis: 100%; max-width: none; }
 .mumu-launcher-path { margin: -14px 0 12px; }
 .automation-tool-note { grid-column: 1 / -1; max-width: none; margin-left: 45px; }
 @media (max-width: 850px) {

@@ -24,6 +24,8 @@
     "allow-launch-automation-tool",
     "allow-choose-launch-path",
     "allow-reset-launch-path",
+    "allow-check-game-update",
+    "allow-open-game-launcher",
     "allow-fetch-reminders",
     "allow-list-gacha",
     "allow-import-gacha",

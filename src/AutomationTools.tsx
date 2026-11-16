@@ -1,6 +1,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { Gamepad2, Play, RefreshCw } from "lucide-react";
 import { useEffect, useState } from "react";
+import { GameUpdateStatus } from "./GameUpdateStatus";
 import { errorMessage, games } from "./model";
 
 const tools = [
@@ -124,6 +125,8 @@ export function AutomationTools({ data }: { data: Launchers }) {
             <LauncherPathActions row={row} disabled={loading || !!action}
               onChoose={() => void run(tool.id, "choose")} onReset={() => void run(tool.id, "reset")} />
           </div>
+          {row?.path && status !== "missing" && (tool.id === "genshin" || tool.id === "starrail") &&
+            <GameUpdateStatus key={row.path} tool={tool.id} name={tool.name} refreshing={loading} disabled={!!action} />}
           {failure && <p className="small device-start-error automation-tool-note" role="alert">{failure}</p>}
         </li>;
       })}

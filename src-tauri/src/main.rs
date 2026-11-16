@@ -6,6 +6,7 @@ mod battle_records;
 mod characters;
 mod community;
 mod gacha;
+mod game_updates;
 mod genshin_wishes;
 mod miyoushe_login;
 mod mumu;
@@ -55,6 +56,8 @@ fn main() {
             automation_tools::launch_automation_tool,
             automation_tools::choose_launch_path,
             automation_tools::reset_launch_path,
+            game_updates::check_game_update,
+            game_updates::open_game_launcher,
             reminders::fetch_reminders,
             gacha::list_gacha,
             gacha::import_gacha,

@@ -20,6 +20,8 @@ fn main() {
         "launch_automation_tool",
         "choose_launch_path",
         "reset_launch_path",
+        "check_game_update",
+        "open_game_launcher",
         "fetch_reminders",
         "list_gacha",
         "import_gacha",

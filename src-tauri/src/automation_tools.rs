@@ -249,7 +249,7 @@ async fn refresh_tool(tool: Tool, path: Option<PathBuf>) -> Result<ToolStatus, S
 }
 
 #[cfg(windows)]
-mod windows_launcher {
+pub(crate) mod windows_launcher {
     use super::{Source, Status, Tool, ToolStatus};
     use std::{
         collections::BTreeMap,
@@ -302,6 +302,18 @@ mod windows_launcher {
     static LAUNCHING: Mutex<()> = Mutex::new(());
     static PICKING: Mutex<()> = Mutex::new(());
 
+    pub(crate) struct PcGameInstallation {
+        pub executable: PathBuf,
+        pub edition: Option<&'static str>,
+        pub launcher: Option<PathBuf>,
+    }
+
+    struct HoYoPlayInstallation {
+        executable: PathBuf,
+        edition: &'static str,
+        launcher: Option<PathBuf>,
+    }
+
     pub(super) fn list(paths: &BTreeMap<Tool, PathBuf>) -> Vec<ToolStatus> {
         let running = running_paths();
         TOOLS
@@ -342,10 +354,10 @@ mod windows_launcher {
         })?;
         let _guard = LAUNCHING.lock().unwrap_or_else(|error| error.into_inner());
         if !is_running(&path, &running_paths()) {
-            let directory = path.parent().ok_or("安装目录无效。")?;
             if matches!(tool, Tool::Genshin | Tool::Starrail) {
-                open_game(&path, directory)?;
+                open_executable(&path, "游戏")?;
             } else {
+                let directory = path.parent().ok_or("安装目录无效。")?;
                 Command::new(&path)
                     .current_dir(directory)
                     .spawn()
@@ -369,33 +381,25 @@ mod windows_launcher {
         }
         let detected = match tool {
             Tool::Mumu => crate::mumu::managers().into_iter().next(),
-            Tool::Genshin | Tool::Starrail => hoyoplay_game(tool).or_else(|| find_shortcut(tool)),
+            Tool::Genshin | Tool::Starrail => hoyoplay_installation(tool, None)
+                .map(|install| install.executable)
+                .or_else(|| find_shortcut(tool)),
             _ => find_shortcut(tool),
         };
         (detected, Source::Auto)
     }
 
     fn find_shortcut(tool: Tool) -> Option<PathBuf> {
-        let _com = ComApartment::initialize()?;
-        let resolve = |path: PathBuf| {
+        search_shortcuts(|path| {
             if tool.valid_path(&path) {
                 return Some(path);
             }
-            if matches!(tool, Tool::Genshin | Tool::Starrail)
-                && path
-                    .file_name()
-                    .is_some_and(|name| name.eq_ignore_ascii_case("launcher.exe"))
-            {
-                let config = fs::read_to_string(path.parent()?.join("config.ini")).ok()?;
-                let directory = config
-                    .lines()
-                    .filter_map(|line| line.split_once('='))
-                    .find(|(key, _)| key.trim().eq_ignore_ascii_case("game_install_path"))?
-                    .1;
-                return game_in_directory(tool, Path::new(directory.trim().trim_matches('"')));
-            }
-            None
-        };
+            legacy_launcher_game(tool, &path)
+        })
+    }
+
+    fn search_shortcuts(resolve: impl Fn(PathBuf) -> Option<PathBuf>) -> Option<PathBuf> {
+        let _com = ComApartment::initialize()?;
         [
             (&FOLDERID_Desktop, 0),
             (&FOLDERID_PublicDesktop, 0),
@@ -404,6 +408,66 @@ mod windows_launcher {
         ]
         .into_iter()
         .find_map(|(folder, depth)| find_shortcut_target(&known_folder(folder)?, depth, &resolve))
+    }
+
+    pub(crate) fn ini_value(path: &Path, key: &str) -> Option<String> {
+        let config = fs::read_to_string(path).ok()?;
+        config
+            .trim_start_matches('\u{feff}')
+            .lines()
+            .filter_map(|line| line.split_once('='))
+            .find(|(name, _)| name.trim().eq_ignore_ascii_case(key))
+            .map(|(_, value)| value.trim().trim_matches('"').trim().to_owned())
+            .filter(|value| !value.is_empty())
+    }
+
+    fn legacy_launcher_game(tool: Tool, launcher: &Path) -> Option<PathBuf> {
+        if !matches!(tool, Tool::Genshin | Tool::Starrail)
+            || !launcher
+                .file_name()
+                .is_some_and(|name| name.eq_ignore_ascii_case("launcher.exe"))
+        {
+            return None;
+        }
+        let config = launcher.parent()?.join("config.ini");
+        let directory = ini_value(&config, "game_install_path")?;
+        game_in_directory(tool, Path::new(&directory))
+    }
+
+    pub(crate) fn pc_game_installation(
+        tool: Tool,
+        manual: Option<PathBuf>,
+    ) -> Result<PcGameInstallation, String> {
+        if !matches!(tool, Tool::Genshin | Tool::Starrail) {
+            return Err("这个入口没有 PC 游戏版本。".into());
+        }
+        let (path, _) = find_executable(tool, manual);
+        let executable = path
+            .filter(|path| tool.valid_path(path))
+            .ok_or("未找到有效的游戏安装。")?;
+        let registered = hoyoplay_installation(tool, Some(&executable));
+        let edition = registered.as_ref().map(|install| install.edition);
+        let launcher = registered.and_then(|install| install.launcher).or_else(|| {
+            let matching_launcher = |path: PathBuf| {
+                if !path.is_absolute() || !path.is_file() {
+                    return None;
+                }
+                legacy_launcher_game(tool, &path)
+                    .filter(|game| same_path(game, &executable))
+                    .map(|_| path)
+            };
+            let directory = executable.parent()?;
+            directory
+                .ancestors()
+                .take(2)
+                .find_map(|directory| matching_launcher(directory.join("launcher.exe")))
+                .or_else(|| search_shortcuts(matching_launcher))
+        });
+        Ok(PcGameInstallation {
+            executable,
+            edition,
+            launcher,
+        })
     }
 
     fn game_in_directory(tool: Tool, directory: &Path) -> Option<PathBuf> {
@@ -416,7 +480,7 @@ mod windows_launcher {
             .filter(|path| tool.valid_path(path))
     }
 
-    fn hoyoplay_game(tool: Tool) -> Option<PathBuf> {
+    fn hoyoplay_installation(tool: Tool, matching: Option<&Path>) -> Option<HoYoPlayInstallation> {
         use winreg::{RegKey, enums::HKEY_CURRENT_USER};
         let editions = match tool {
             Tool::Genshin => ["hk4e_cn", "hk4e_global"],
@@ -430,14 +494,28 @@ mod windows_launcher {
                     continue;
                 };
                 for channel in launcher.enum_keys().flatten() {
-                    let Ok(game) = launcher.open_subkey(format!("{channel}\\{edition}")) else {
+                    let Ok(channel) = launcher.open_subkey(channel) else {
+                        continue;
+                    };
+                    let Ok(game) = channel.open_subkey(edition) else {
                         continue;
                     };
                     let Ok(directory) = game.get_value::<String, _>("GameInstallPath") else {
                         continue;
                     };
-                    if let Some(path) = game_in_directory(tool, Path::new(&directory)) {
-                        return Some(path);
+                    if let Some(executable) = game_in_directory(tool, Path::new(&directory))
+                        && matching.is_none_or(|path| same_path(path, &executable))
+                    {
+                        let launcher = channel
+                            .get_value::<String, _>("InstallPath")
+                            .ok()
+                            .map(|directory| Path::new(&directory).join("launcher.exe"))
+                            .filter(|path| path.is_absolute() && path.is_file());
+                        return Some(HoYoPlayInstallation {
+                            executable,
+                            edition,
+                            launcher,
+                        });
                     }
                 }
             }
@@ -449,10 +527,10 @@ mod windows_launcher {
         path.as_os_str().encode_wide().chain([0]).collect()
     }
 
-    fn open_game(path: &Path, directory: &Path) -> Result<(), String> {
+    pub(crate) fn open_executable(path: &Path, name: &str) -> Result<(), String> {
         let _com = ComApartment::initialize().ok_or("无法初始化 Windows 启动服务。")?;
         let executable = wide(path);
-        let directory = wide(directory);
+        let directory = wide(path.parent().ok_or("安装目录无效。")?);
         let mut info = SHELLEXECUTEINFOW {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
             fMask: SEE_MASK_NOASYNC,
@@ -464,9 +542,9 @@ mod windows_launcher {
         };
         unsafe { ShellExecuteExW(&mut info) }.map_err(|error| {
             if error.code() == ERROR_CANCELLED.to_hresult() {
-                "已取消启动游戏。".into()
+                format!("已取消启动{name}。")
             } else {
-                format!("无法打开游戏（{}）。", error.code())
+                format!("无法打开{name}（{}）。", error.code())
             }
         })
     }
@@ -628,5 +706,11 @@ mod windows_launcher {
             let candidate = fs::canonicalize(candidate).unwrap_or_else(|_| candidate.clone());
             candidate.as_os_str().eq_ignore_ascii_case(path.as_os_str())
         })
+    }
+
+    fn same_path(left: &Path, right: &Path) -> bool {
+        let left = fs::canonicalize(left).unwrap_or_else(|_| left.to_owned());
+        let right = fs::canonicalize(right).unwrap_or_else(|_| right.to_owned());
+        left.as_os_str().eq_ignore_ascii_case(right.as_os_str())
     }
 }
