@@ -1,23 +1,29 @@
 import { invoke } from "@tauri-apps/api/core";
-import { ChevronDown, ChevronUp, CircleAlert, Eye, EyeOff, GripVertical, Link2, Pencil, Plus, RefreshCw, ScanLine, Sparkles, Star, StickyNote, Trash2, Trophy, UserRound, UsersRound, X } from "lucide-react";
-import { useEffect, useRef, useState, type DragEvent, type FormEvent, type ReactNode } from "react";
+import { ChevronDown, ChevronUp, CircleAlert, Clock, Eye, EyeOff, GripVertical, Link2, Pencil, Plus, RefreshCw, ScanLine, Sparkles, Star, StickyNote, Trash2, Trophy, UserRound, UsersRound, X } from "lucide-react";
+import { useEffect, useRef, useState, type CSSProperties, type DragEvent, type FormEvent, type ReactNode } from "react";
 import { dateTime, errorMessage, games, type Account, type Game, type Meter } from "./model";
 import { MiyousheQr } from "./MiyousheQr";
+import { formatProgressLabel, type Progress } from "./progress";
 
 export function GameMark({ game }: { game: Game }) {
   return <span className={"game-mark " + game} aria-hidden="true">{games[game].mark}</span>;
 }
 
-function ResourceMeter({ label, meter }: { label: string; meter: Meter | null }) {
+function ResourceMeter({ label, meter, caution = false }: { label: string; meter: Meter | null; caution?: boolean }) {
+  const pct = meter && meter.maximum > 0 ? Math.min(100, Math.round((meter.current / meter.maximum) * 100)) : 0;
+  const nearCap = caution && pct >= 85;
   return (
     <div className="resource">
       <div className="resource-value">
         <span>{label}</span>
         {meter ? (
-          <span><strong>{meter.current}</strong><span className="muted"> / {meter.maximum}</span></span>
+          <span className="tabular"><strong>{meter.current}</strong><span className="muted"> / {meter.maximum}</span></span>
         ) : <span className="muted">暂无数据</span>}
       </div>
-      {meter && <progress aria-label={label} value={Math.min(meter.current, meter.maximum)} max={meter.maximum} />}
+      {meter && <div className="meter-track" role="progressbar" aria-label={label} aria-valuemin={0}
+        aria-valuemax={meter.maximum} aria-valuenow={Math.min(meter.current, meter.maximum)}>
+        <div className="meter-fill" data-caution={nearCap || undefined} style={{ width: `${pct}%` }} />
+      </div>}
     </div>
   );
 }
@@ -33,10 +39,12 @@ interface CardOrder {
   drop: (source: string) => void;
 }
 
-export function AccountCard({ account, busy, refreshing, order, onFollow, onEdit, onRemove, onGacha, onBattle, onCharacters, onRefresh, onMemo, onVisibility }: {
+export function AccountCard({ account, index = 0, busy, refreshing, refreshProgress, order, onFollow, onEdit, onRemove, onGacha, onBattle, onCharacters, onRefresh, onMemo, onVisibility }: {
   account: Account;
+  index?: number;
   busy: boolean;
   refreshing: boolean;
+  refreshProgress?: Progress | null;
   order?: CardOrder;
   onFollow: () => void;
   onEdit: () => void;
@@ -62,8 +70,11 @@ export function AccountCard({ account, busy, refreshing, order, onFollow, onEdit
     order.dragOver();
   }
 
+  const hasMiniMetrics = Boolean(notes?.assignments || notes?.homeCoin || notes?.reserveStamina != null || notes?.weeklyActivity || notes?.simulatedUniverse);
+
   return (
-    <article className="account-card" data-dragging={order?.dragging || undefined}
+    <article className="account-card" data-game={role.game} data-dragging={order?.dragging || undefined}
+      style={{ "--index": index } as CSSProperties}
       data-drop-position={order?.dropPosition} onDragOver={acceptDrop} onDrop={event => {
         if (!order?.dragOver || busy) return;
         event.preventDefault();
@@ -97,45 +108,57 @@ export function AccountCard({ account, busy, refreshing, order, onFollow, onEdit
         <span>{account.memo}</span>
       </button>}
       <div className="account-meters">
-        <ResourceMeter label={game.stamina} meter={notes?.stamina ?? null} />
-        {notes?.activity && <ResourceMeter label={game.activity} meter={notes.activity} />}
+        <ResourceMeter label={game.stamina} meter={notes?.stamina ?? null} caution />
         {notes?.fullAt && notes.stamina && notes.stamina.current < notes.stamina.maximum ? (
-          <p className="small muted">预计 {dateTime.format(notes.fullAt * 1000)} 回满</p>
+          <p className="meter-meta"><Clock size={12} aria-hidden="true" />预计 {dateTime.format(notes.fullAt * 1000)} 回满</p>
         ) : null}
-        {notes?.assignments && <div>
-          <div className="resource-value"><span>{assignmentLabel}</span>
-            <span><strong>{notes.assignments.current}</strong><span className="muted"> / {notes.assignments.maximum}</span></span>
-          </div>
-          {!!notes.assignmentsReady && <p className="small assignment-ready">{notes.assignmentsReady} 项可领取</p>}
+        {notes?.activity && <ResourceMeter label={game.activity} meter={notes.activity} />}
+        {hasMiniMetrics && <div className="mini-metrics-grid">
+          {notes?.assignments && <div className="mini-metric">
+            <span className="mini-metric-label">{assignmentLabel}</span>
+            <span className="mini-metric-value">{notes.assignments.current} / {notes.assignments.maximum}</span>
+            {!!notes.assignmentsReady && <span className="mini-metric-sub">{notes.assignmentsReady} 项可领取</span>}
+          </div>}
+          {notes?.homeCoin && <div className="mini-metric">
+            <span className="mini-metric-label">洞天宝钱</span>
+            <span className="mini-metric-value">{notes.homeCoin.current} / {notes.homeCoin.maximum}</span>
+          </div>}
+          {notes?.reserveStamina != null && <div className="mini-metric">
+            <span className="mini-metric-label">储备开拓力</span>
+            <span className="mini-metric-value">{notes.reserveStamina}{notes.reserveFull ? " · 已满" : ""}</span>
+          </div>}
+          {notes?.weeklyActivity && <div className="mini-metric">
+            <span className="mini-metric-label">周活跃度</span>
+            <span className="mini-metric-value">{notes.weeklyActivity.current} / {notes.weeklyActivity.maximum}</span>
+          </div>}
+          {notes?.simulatedUniverse && <div className="mini-metric">
+            <span className="mini-metric-label">模拟宇宙积分</span>
+            <span className="mini-metric-value">{notes.simulatedUniverse.current} / {notes.simulatedUniverse.maximum}</span>
+          </div>}
         </div>}
-        {notes?.homeCoin && <ResourceMeter label="洞天宝钱" meter={notes.homeCoin} />}
-        {notes?.reserveStamina != null && <div className="resource-value">
-          <span>储备开拓力</span><span><strong>{notes.reserveStamina}</strong>{notes.reserveFull && <span className="muted"> · 已满</span>}</span>
-        </div>}
-        {notes?.weeklyActivity && <ResourceMeter label="周活跃度" meter={notes.weeklyActivity} />}
-        {notes?.simulatedUniverse && <ResourceMeter label="模拟宇宙积分" meter={notes.simulatedUniverse} />}
       </div>
       {issue && <p className="card-issue"><CircleAlert size={15} />{issue}</p>}
       <div className="card-links">
-        {onRefresh && <button type="button" className="text-button" disabled={busy} onClick={onRefresh}
+        {onRefresh && <button type="button" className="chip-action tabular" disabled={busy} onClick={onRefresh}
           aria-label={refreshing ? "正在刷新「" + role.name + "」" : "刷新「" + role.name + "」"}>
-          <RefreshCw size={15} className={refreshing ? "spin" : undefined} />{refreshing ? "刷新中…" : "刷新"}
+          <RefreshCw size={13} className={refreshing ? "spin" : undefined} />
+          {refreshing ? formatProgressLabel(refreshProgress ?? null, "刷新中…", "刷新中") : "刷新"}
         </button>}
-        {onBattle && <button type="button" className="text-button" onClick={onBattle}>
-          <Trophy size={15} />战绩
+        {onBattle && <button type="button" className="chip-action" onClick={onBattle}>
+          <Trophy size={13} />战绩
         </button>}
-        {onCharacters && <button type="button" className="text-button" onClick={onCharacters}>
-          <UsersRound size={15} />角色
+        {onCharacters && <button type="button" className="chip-action" onClick={onCharacters}>
+          <UsersRound size={13} />角色
         </button>}
-        {onGacha && <button type="button" className="text-button" onClick={onGacha}>
-          <Sparkles size={15} />{role.game === "genshin" ? "祈愿记录" : "跃迁记录"}
+        {onGacha && <button type="button" className="chip-action" onClick={onGacha}>
+          <Sparkles size={13} />{role.game === "genshin" ? "祈愿记录" : "跃迁记录"}
         </button>}
-        {!account.memo && <button type="button" className="text-button" disabled={busy} onClick={onMemo}>
-          <StickyNote size={15} />备注
+        {!account.memo && <button type="button" className="chip-action" disabled={busy} onClick={onMemo}>
+          <StickyNote size={13} />备注
         </button>}
-        <button type="button" className="text-button" disabled={busy} onClick={onVisibility}
+        <button type="button" className="chip-action" disabled={busy} onClick={onVisibility}
           aria-label={`${account.hidden ? "显示" : "隐藏"}「${role.name}」`}>
-          {account.hidden ? <Eye size={15} /> : <EyeOff size={15} />}{account.hidden ? "恢复显示" : "隐藏"}
+          {account.hidden ? <Eye size={13} /> : <EyeOff size={13} />}{account.hidden ? "恢复显示" : "隐藏"}
         </button>
       </div>
       <div className="account-footer">

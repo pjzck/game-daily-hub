@@ -1,18 +1,20 @@
 use crate::{
     battle_records::{self, BattleRecords},
-    community, protected,
+    community,
+    progress::{Progress, ProgressSink, channel_sink, emit},
+    protected,
+    storage::Database,
 };
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs,
-    io::{ErrorKind, Write},
-    path::PathBuf,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
-use tauri::State;
+use tauri::{State, ipc::Channel};
 use tokio::sync::Mutex;
 use uuid::Uuid;
+
+pub(crate) mod storage;
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -30,7 +32,7 @@ pub enum Source {
     Miyoushe,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Role {
     pub game: Game,
@@ -50,14 +52,14 @@ impl Role {
     }
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Meter {
     pub current: u32,
     pub maximum: u32,
 }
 
-#[derive(Clone, Default, Deserialize, Serialize)]
+#[derive(Clone, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(default, rename_all = "camelCase")]
 pub struct Notes {
     pub stamina: Option<Meter>,
@@ -72,7 +74,7 @@ pub struct Notes {
     pub simulated_universe: Option<Meter>,
 }
 
-#[derive(Clone, Deserialize, Serialize)]
+#[derive(Clone, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Account {
     pub id: Uuid,
@@ -143,15 +145,15 @@ impl Workspace {
 }
 
 pub struct AccountStore {
-    path: PathBuf,
+    database: Database,
     operation: Mutex<()>,
     pub(crate) client: reqwest::Client,
 }
 
 impl AccountStore {
-    pub fn open(directory: PathBuf) -> Result<Self, reqwest::Error> {
+    pub(crate) fn new(database: Database) -> Result<Self, reqwest::Error> {
         Ok(Self {
-            path: directory.join("accounts.json"),
+            database,
             operation: Mutex::new(()),
             client: reqwest::Client::builder()
                 .https_only(true)
@@ -162,38 +164,27 @@ impl AccountStore {
         })
     }
 
+    #[cfg(test)]
+    pub(crate) fn open(directory: std::path::PathBuf) -> Result<Self, String> {
+        Self::new(crate::storage::open(&directory)?).map_err(|error| error.to_string())
+    }
+
     pub(crate) async fn linked_session(&self, id: Uuid) -> Result<(Role, Credentials), String> {
         let _guard = self.operation.lock().await;
-        linked_session(&self.read()?, id)
+        linked_session(&self.read().await?, id)
     }
 
-    fn read(&self) -> Result<Workspace, String> {
-        match fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|_| "本地账号文件无法读取，请检查 accounts.json。".into()),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Workspace::default()),
-            Err(_) => Err("无法访问本地账号文件，请检查目录权限。".into()),
-        }
+    async fn read(&self) -> Result<Workspace, String> {
+        self.database.run(storage::load).await
     }
 
-    fn save(&self, mut workspace: Workspace) -> Result<Vec<Account>, String> {
-        workspace.credentials.retain(|id, _| {
-            workspace
-                .accounts
-                .iter()
-                .any(|entry| entry.connection == Some(*id))
-        });
-        let parent = self.path.parent().expect("account file has a parent");
-        let error = |_| "无法保存本地账号，请检查目录权限和磁盘空间。".to_string();
-        fs::create_dir_all(parent).map_err(error)?;
-        let mut file = tempfile::NamedTempFile::new_in(parent).map_err(error)?;
-        serde_json::to_writer(&mut file, &workspace)
-            .map_err(|_| "无法写入本地账号。".to_string())?;
-        file.flush().map_err(error)?;
-        file.as_file().sync_all().map_err(error)?;
-        file.persist(&self.path)
-            .map_err(|_| "无法替换本地账号文件。".to_string())?;
-        Ok(workspace.accounts)
+    async fn save(&self, workspace: Workspace) -> Result<Vec<Account>, String> {
+        self.database
+            .run(move |connection| {
+                storage::save(connection, &workspace)?;
+                Ok(workspace.accounts)
+            })
+            .await
     }
 }
 
@@ -207,16 +198,18 @@ pub fn now() -> u64 {
 #[tauri::command]
 pub async fn list_accounts(store: State<'_, AccountStore>) -> Result<Vec<Account>, String> {
     let _guard = store.operation.lock().await;
-    Ok(store.read()?.accounts)
+    Ok(store.read().await?.accounts)
 }
 
 #[tauri::command]
 pub async fn get_battle_records(
     id: Uuid,
+    on_progress: Channel<Progress>,
     store: State<'_, AccountStore>,
 ) -> Result<BattleRecords, String> {
+    let sink = channel_sink(on_progress);
     let (role, credentials) = store.linked_session(id).await?;
-    battle_records::fetch(&store.client, &credentials, &role).await
+    battle_records::fetch(&store.client, &credentials, &role, &sink).await
 }
 
 fn linked_session(workspace: &Workspace, id: Uuid) -> Result<(Role, Credentials), String> {
@@ -239,9 +232,9 @@ pub async fn update_account_card(
     store: State<'_, AccountStore>,
 ) -> Result<Vec<Account>, String> {
     let _guard = store.operation.lock().await;
-    let mut workspace = store.read()?;
+    let mut workspace = store.read().await?;
     update_card(&mut workspace.accounts, id, change)?;
-    store.save(workspace)
+    store.save(workspace).await
 }
 
 fn update_card(accounts: &mut [Account], id: Uuid, change: CardChange) -> Result<(), String> {
@@ -287,7 +280,7 @@ pub async fn save_manual_account(
     store: State<'_, AccountStore>,
 ) -> Result<Vec<Account>, String> {
     let _guard = store.operation.lock().await;
-    let mut workspace = store.read()?;
+    let mut workspace = store.read().await?;
     let mut role = input.role;
     role.name = role.name.trim().to_owned();
     role.uid = role.uid.trim().to_owned();
@@ -349,7 +342,7 @@ pub async fn save_manual_account(
         }
         None => workspace.accounts.push(account),
     }
-    store.save(workspace)
+    store.save(workspace).await
 }
 
 #[tauri::command]
@@ -358,7 +351,7 @@ pub async fn remove_account(
     store: State<'_, AccountStore>,
 ) -> Result<Vec<Account>, String> {
     let _guard = store.operation.lock().await;
-    let mut workspace = store.read()?;
+    let mut workspace = store.read().await?;
     let account = workspace
         .accounts
         .iter()
@@ -372,7 +365,7 @@ pub async fn remove_account(
     } else {
         workspace.accounts.retain(|entry| entry.id != id);
     }
-    store.save(workspace)
+    store.save(workspace).await
 }
 
 #[tauri::command]
@@ -396,7 +389,7 @@ pub(crate) async fn connect(
     let source = Source::Miyoushe;
 
     let _guard = store.operation.lock().await;
-    let mut workspace = store.read()?;
+    let mut workspace = store.read().await?;
     let roles = community::roles(&store.client, &credentials).await?;
     if roles.is_empty() {
         return Err("社区账号下没有找到本期支持的已绑定角色。".into());
@@ -426,27 +419,34 @@ pub(crate) async fn connect(
         connection,
         &credentials,
         roles,
+        None,
     )
     .await;
     workspace.credentials.insert(connection, encrypted);
-    store.save(workspace)
+    store.save(workspace).await
 }
 
 #[tauri::command]
 pub async fn refresh_account(
     id: Uuid,
+    on_progress: Channel<Progress>,
     store: State<'_, AccountStore>,
 ) -> Result<Vec<Account>, String> {
+    let sink = channel_sink(on_progress);
     let _guard = store.operation.lock().await;
-    let mut workspace = store.read()?;
-    refresh_one(&store.client, &mut workspace, id).await?;
-    store.save(workspace)
+    let mut workspace = store.read().await?;
+    refresh_one(&store.client, &mut workspace, id, &sink).await?;
+    emit(&sink, 2, 3, "正在保存本地数据");
+    let saved = store.save(workspace).await?;
+    emit(&sink, 3, 3, "刷新完成");
+    Ok(saved)
 }
 
 async fn refresh_one(
     client: &reqwest::Client,
     workspace: &mut Workspace,
     id: Uuid,
+    progress: &ProgressSink,
 ) -> Result<(), String> {
     let index = workspace
         .accounts
@@ -454,10 +454,12 @@ async fn refresh_one(
         .position(|entry| entry.id == id)
         .ok_or("找不到这张账号卡片。")?;
     let account = &workspace.accounts[index];
+    let role_name = account.role.name.clone();
     let connection = account
         .connection
         .filter(|_| account.source == Source::Miyoushe)
         .ok_or("请先连接该角色的米游社账号。")?;
+    emit(progress, 0, 3, format!("正在验证「{role_name}」连接"));
     let profile = async {
         let credentials = workspace.credentials_for(connection)?;
         let roles = community::roles(client, &credentials).await?;
@@ -473,6 +475,7 @@ async fn refresh_one(
         Ok::<_, String>((role, credentials, single_role))
     }
     .await;
+    emit(progress, 1, 3, format!("正在刷新「{role_name}」便笺"));
     let account = &mut workspace.accounts[index];
     match profile {
         Ok((role, credentials, single_role)) => {
@@ -486,10 +489,20 @@ async fn refresh_one(
     Ok(())
 }
 
+struct AccountRefreshTracker<'a> {
+    sink: &'a ProgressSink,
+    completed: usize,
+    total: usize,
+}
+
 #[tauri::command]
-pub async fn refresh_accounts(store: State<'_, AccountStore>) -> Result<Vec<Account>, String> {
+pub async fn refresh_accounts(
+    on_progress: Channel<Progress>,
+    store: State<'_, AccountStore>,
+) -> Result<Vec<Account>, String> {
+    let sink = channel_sink(on_progress);
     let _guard = store.operation.lock().await;
-    let mut workspace = store.read()?;
+    let mut workspace = store.read().await?;
     let connections: std::collections::BTreeSet<Uuid> = workspace
         .accounts
         .iter()
@@ -498,8 +511,32 @@ pub async fn refresh_accounts(store: State<'_, AccountStore>) -> Result<Vec<Acco
     if connections.is_empty() {
         return Ok(workspace.accounts);
     }
+    let linked_count = workspace
+        .accounts
+        .iter()
+        .filter(|account| account.connection.is_some())
+        .count();
+    let mut tracker = AccountRefreshTracker {
+        sink: &sink,
+        completed: 0,
+        total: connections.len() + linked_count,
+    };
+    emit(sink_ref(&tracker), 0, tracker.total, "准备刷新米游社账号");
     for connection in connections {
-        if let Err(error) = refresh_connection(&store.client, &mut workspace, connection).await {
+        let cached_for_conn = workspace
+            .accounts
+            .iter()
+            .filter(|entry| entry.connection == Some(connection))
+            .count();
+        if let Err(error) = refresh_connection(
+            &store.client,
+            &mut workspace,
+            connection,
+            Some(&mut tracker),
+            cached_for_conn,
+        )
+        .await
+        {
             for account in workspace
                 .accounts
                 .iter_mut()
@@ -507,19 +544,60 @@ pub async fn refresh_accounts(store: State<'_, AccountStore>) -> Result<Vec<Acco
             {
                 account.issue = Some(error.clone());
             }
+            tracker.completed = (tracker.completed + 1 + cached_for_conn).min(tracker.total);
+            emit(
+                tracker.sink,
+                tracker.completed,
+                tracker.total,
+                "账号连接检查完成",
+            );
         }
     }
-    store.save(workspace)
+    emit(tracker.sink, tracker.total, tracker.total, "正在保存本地数据");
+    store.save(workspace).await
+}
+
+fn sink_ref<'a>(tracker: &AccountRefreshTracker<'a>) -> &'a ProgressSink {
+    tracker.sink
 }
 
 async fn refresh_connection(
     client: &reqwest::Client,
     workspace: &mut Workspace,
     connection: Uuid,
+    mut tracker: Option<&mut AccountRefreshTracker<'_>>,
+    cached_for_conn: usize,
 ) -> Result<(), String> {
+    if let Some(state) = tracker.as_deref_mut() {
+        emit(
+            state.sink,
+            state.completed,
+            state.total,
+            "正在获取米游社角色列表",
+        );
+    }
     let credentials = workspace.credentials_for(connection)?;
     let roles = community::roles(client, &credentials).await?;
-    apply_roles(workspace, client, connection, &credentials, roles).await;
+    if let Some(state) = tracker.as_deref_mut() {
+        state.completed += 1;
+        let delta = roles.len() as isize - cached_for_conn as isize;
+        state.total = (state.total as isize + delta).max(state.completed as isize) as usize;
+        emit(
+            state.sink,
+            state.completed,
+            state.total,
+            format!("已获取 {} 个角色", roles.len()),
+        );
+    }
+    apply_roles(
+        workspace,
+        client,
+        connection,
+        &credentials,
+        roles,
+        tracker,
+    )
+    .await;
     Ok(())
 }
 
@@ -529,6 +607,7 @@ async fn apply_roles(
     connection: Uuid,
     credentials: &Credentials,
     roles: Vec<Role>,
+    mut tracker: Option<&mut AccountRefreshTracker<'_>>,
 ) {
     for account in workspace
         .accounts
@@ -547,6 +626,15 @@ async fn apply_roles(
         .filter(|role| role.game == Game::Starrail)
         .count();
     for role in roles {
+        if let Some(state) = tracker.as_deref_mut() {
+            emit(
+                state.sink,
+                state.completed,
+                state.total,
+                format!("正在刷新「{}」", role.name),
+            );
+        }
+        let role_name = role.name.clone();
         let single_role = match role.game {
             Game::Genshin => genshin_roles == 1,
             Game::Starrail => starrail_roles == 1,
@@ -583,6 +671,15 @@ async fn apply_roles(
         account.source = Source::Miyoushe;
         account.connection = Some(connection);
         apply_notes(account, profile_at, result);
+        if let Some(state) = tracker.as_deref_mut() {
+            state.completed = (state.completed + 1).min(state.total);
+            emit(
+                state.sink,
+                state.completed,
+                state.total,
+                format!("已刷新「{role_name}」"),
+            );
+        }
     }
 }
 
@@ -602,6 +699,7 @@ fn apply_notes(account: &mut Account, profile_at: u64, result: Result<Notes, Str
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::fs;
 
     #[test]
     #[ignore = "uses local signed-in roles and the live MiYouShe service"]
@@ -610,7 +708,7 @@ mod tests {
             let directory =
                 std::env::var_os("GAME_DAILY_HUB_DATA_DIR").expect("app data directory");
             let store = AccountStore::open(directory.into()).expect("create HTTP client");
-            let mut workspace = store.read().expect("read linked roles");
+            let mut workspace = store.read().await.expect("read linked roles");
             let mut added = 0;
             for game in [Game::Genshin, Game::Starrail] {
                 let id = workspace
@@ -621,7 +719,7 @@ mod tests {
                     .expect("linked game role")
                     .id;
                 let before = serde_json::to_value(&workspace.accounts).unwrap();
-                refresh_one(&store.client, &mut workspace, id)
+                refresh_one(&store.client, &mut workspace, id, &crate::progress::noop_sink())
                     .await
                     .expect("refresh one role");
                 let after = serde_json::to_value(&workspace.accounts).unwrap();
@@ -664,7 +762,7 @@ mod tests {
             let directory = std::env::var_os("GAME_DAILY_HUB_DATA_DIR")
                 .expect("set GAME_DAILY_HUB_DATA_DIR to the signed-in app's data directory");
             let store = AccountStore::open(directory.into()).expect("create HTTP client");
-            let workspace = store.read().expect("read accounts");
+            let workspace = store.read().await.expect("read accounts");
             for game in [Game::Genshin, Game::Starrail] {
                 let mut accounts = workspace
                     .accounts
@@ -675,9 +773,10 @@ mod tests {
                 for account in accounts {
                     let (role, credentials) =
                         linked_session(&workspace, account.id).expect("load signed-in role");
-                    let records = battle_records::fetch(&store.client, &credentials, &role)
-                        .await
-                        .expect("fetch battle records");
+                    let records =
+                        battle_records::fetch(&store.client, &credentials, &role, &crate::progress::noop_sink())
+                            .await
+                            .expect("fetch battle records");
                     let data = serde_json::to_value(records).unwrap();
                     for mode in data["modes"].as_array().unwrap() {
                         let status = mode["status"].as_str().unwrap();
@@ -707,78 +806,81 @@ mod tests {
 
     #[test]
     fn legacy_cards_keep_local_preferences_on_disk() {
-        let directory = tempfile::tempdir().unwrap();
-        let store = AccountStore::open(directory.path().to_path_buf()).unwrap();
-        let role = json!({ "game": "genshin", "uid": "100000001", "server": "cn_gf01", "serverName": "示例", "name": "示例", "level": 10 });
-        let ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
-        let accounts =
-            ids.map(|id| json!({ "id": id, "role": role, "source": "manual", "profileAt": 1 }));
-        fs::write(
-            &store.path,
-            json!({ "accounts": accounts, "credentials": {} }).to_string(),
-        )
-        .unwrap();
+        tauri::async_runtime::block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let role = json!({ "game": "genshin", "uid": "100000001", "server": "cn_gf01", "serverName": "示例", "name": "示例", "level": 10 });
+            let ids = [Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4()];
+            let accounts =
+                ids.map(|id| json!({ "id": id, "role": role, "source": "manual", "profileAt": 1 }));
+            fs::write(
+                directory.path().join("accounts.json"),
+                json!({ "accounts": accounts, "credentials": {} }).to_string(),
+            )
+            .unwrap();
 
-        let mut workspace = store.read().unwrap();
-        assert!(workspace.accounts.iter().all(|account| account.followed));
-        assert!(
-            workspace
-                .accounts
-                .iter()
-                .all(|account| !account.hidden && account.memo.is_empty())
-        );
-        update_card(
-            &mut workspace.accounts,
-            ids[0],
-            CardChange::Follow { followed: false },
-        )
-        .unwrap();
-        update_card(
-            &mut workspace.accounts,
-            ids[0],
-            CardChange::Swap { other_id: ids[2] },
-        )
-        .unwrap();
-        update_card(
-            &mut workspace.accounts,
-            ids[2],
-            CardChange::Move { target_id: ids[0] },
-        )
-        .unwrap();
-        update_card(
-            &mut workspace.accounts,
-            ids[2],
-            CardChange::Move { target_id: ids[0] },
-        )
-        .unwrap();
-        update_card(
-            &mut workspace.accounts,
-            ids[0],
-            CardChange::Visibility { hidden: true },
-        )
-        .unwrap();
-        update_card(
-            &mut workspace.accounts,
-            ids[0],
-            CardChange::Memo {
-                memo: " 主号\n周末清体力 ".into(),
-            },
-        )
-        .unwrap();
-        store.save(workspace).unwrap();
+            let store = AccountStore::open(directory.path().to_path_buf()).unwrap();
+            let mut workspace = store.read().await.unwrap();
+            assert!(workspace.accounts.iter().all(|account| account.followed));
+            assert!(
+                workspace
+                    .accounts
+                    .iter()
+                    .all(|account| !account.hidden && account.memo.is_empty())
+            );
+            update_card(
+                &mut workspace.accounts,
+                ids[0],
+                CardChange::Follow { followed: false },
+            )
+            .unwrap();
+            update_card(
+                &mut workspace.accounts,
+                ids[0],
+                CardChange::Swap { other_id: ids[2] },
+            )
+            .unwrap();
+            update_card(
+                &mut workspace.accounts,
+                ids[2],
+                CardChange::Move { target_id: ids[0] },
+            )
+            .unwrap();
+            update_card(
+                &mut workspace.accounts,
+                ids[2],
+                CardChange::Move { target_id: ids[0] },
+            )
+            .unwrap();
+            update_card(
+                &mut workspace.accounts,
+                ids[0],
+                CardChange::Visibility { hidden: true },
+            )
+            .unwrap();
+            update_card(
+                &mut workspace.accounts,
+                ids[0],
+                CardChange::Memo {
+                    memo: " 主号\n周末清体力 ".into(),
+                },
+            )
+            .unwrap();
+            store.save(workspace).await.unwrap();
 
-        let mut saved = store.read().unwrap().accounts;
-        assert_eq!(
-            saved.iter().map(|account| account.id).collect::<Vec<_>>(),
-            [ids[1], ids[2], ids[0]]
-        );
-        assert!(!saved[2].followed);
-        assert!(saved[2].hidden);
-        assert_eq!(saved[2].memo, "主号\n周末清体力");
-        update_card(&mut saved, ids[0], CardChange::Visibility { hidden: false }).unwrap();
-        update_card(&mut saved, ids[0], CardChange::Memo { memo: " ".into() }).unwrap();
-        assert!(!saved[2].hidden);
-        assert!(saved[2].memo.is_empty());
+            let store = AccountStore::open(directory.path().to_path_buf()).unwrap();
+            let mut saved = store.read().await.unwrap().accounts;
+            assert_eq!(
+                saved.iter().map(|account| account.id).collect::<Vec<_>>(),
+                [ids[1], ids[2], ids[0]]
+            );
+            assert!(!saved[2].followed);
+            assert!(saved[2].hidden);
+            assert_eq!(saved[2].memo, "主号\n周末清体力");
+            update_card(&mut saved, ids[0], CardChange::Visibility { hidden: false }).unwrap();
+            update_card(&mut saved, ids[0], CardChange::Memo { memo: " ".into() }).unwrap();
+            assert!(!saved[2].hidden);
+            assert!(saved[2].memo.is_empty());
+        });
     }
 
     #[test]
@@ -788,12 +890,12 @@ mod tests {
             let directory = std::env::var_os("GAME_DAILY_HUB_DATA_DIR")
                 .expect("set GAME_DAILY_HUB_DATA_DIR to the signed-in app's data directory");
             let store = AccountStore::open(directory.into()).expect("create HTTP client");
-            let mut workspace = store.read().expect("read accounts");
+            let mut workspace = store.read().await.expect("read accounts");
             let connections: Vec<_> = workspace.credentials.keys().copied().collect();
             assert!(!connections.is_empty(), "no signed-in accounts");
             let mut complete = true;
             for connection in connections {
-                refresh_connection(&store.client, &mut workspace, connection)
+                refresh_connection(&store.client, &mut workspace, connection, None, 0)
                     .await
                     .expect("refresh connected roles");
                 for account in workspace

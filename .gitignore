@@ -1,5 +1,6 @@
 # Machine-specific discovery results and credentials
 .local/
+.dsh/
 .env
 .env.*
 !.env.example
@@ -8,6 +9,7 @@ secrets/
 *.db
 *.sqlite
 *.sqlite3
+*.sqlite3-*
 *.log
 *.dmp
 

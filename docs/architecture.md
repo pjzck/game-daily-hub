@@ -1,36 +1,36 @@
-# 架构草案
+# 应用架构
 
-Windows 原型已实现账号卡片、米游社查询入口、抽卡文件导入和按需 MuMu 查询。本文还包含后续任务执行和数据持久化设计。
+Windows 原型已实现账号卡片、米游社查询、抽卡同步和导入、日程提醒与本机启动。下文同时保留后续实体和任务执行的设计。
 
 ## 技术栈
 
 - Windows 桌面端：Tauri 2。
 - 界面：React + TypeScript。
 - 本地服务：Rust，管理进程、设备、数据同步和调度。
-- 持久化：SQLite；Cookie / Token 通过 Windows 安全存储访问。
+- 持久化：应用内置 SQLite；米游社凭据经 Windows DPAPI 加密后存为 BLOB。
 - 现有工具：优先通过独立进程接入；底层运行器按版本验证后再选择。
 
-首版使用 Windows 本机的 MSVC 工具链编译和验证。账号和抽卡记录保存在本地 JSON 文件中，米游社凭据通过 Windows DPAPI 加密。SQLite 和其他平台构建留作后续设计。
+应用使用 Windows 本机的 MSVC 工具链。账号、抽卡和手动启动路径通过各业务模块的存储代码持久化到同一个本地 SQLite 库。
 
 ## 模块关系
 
 ```mermaid
 flowchart TD
-    UI[账号总览与任务界面] --> Core[Rust 应用服务]
-    Core --> DB[(SQLite)]
-    Core --> Vault[系统凭据存储]
-    Core --> Device[设备适配器]
-    Core --> Runner[执行适配器]
-    Core --> Data[数据适配器]
-    Core --> Launcher[客户端启动适配器]
-    Device --> MuMu[MuMuManager / ADB]
-    Runner --> Maa[MAA / MaaCore]
-    Runner --> M9a[M9A / MaaFramework]
-    Data --> Hoyo[米游社 / HoYoLAB]
-    Data --> Kuro[库街区]
+    UI["React 界面"] --> IPC["Tauri 命令"]
+    IPC --> Modules["账号、抽卡、启动业务模块"]
+    Modules --> Data["各模块的 storage：映射与查询"]
+    Modules --> Adapters["米游社、游戏接口、Windows 与 MuMu"]
+    Data --> DB["共享 SQLite 连接与后台执行"]
+    DB --> File[("game-daily-hub.sqlite3")]
+    Legacy["旧 JSON 备份"] --> Migration["应用启动：按数据库版本导入"]
+    Migration --> Data
 ```
 
-## 核心实体
+初次迁移把建表、旧数据导入和数据库版本写入同一事务。原 JSON 文件作为备份保留。UIGF 和 SRGF 文件走抽卡导入入口，最终由数据库的唯一键去重。到期日程保存在 WebView 缓存，进程和版本检测结果在运行时更新。
+
+Rust 的 `process_monitor` 统一管理 Windows 进程句柄和退出检测。游戏和辅助工具按可执行文件路径匹配进程，MuMu 按管理程序返回的实例 PID 匹配进程。MuMu 的 Android 就绪状态和启动条件仍由管理程序确认。
+
+## 后续实体设计
 
 | 实体 | 关键内容 |
 | --- | --- |

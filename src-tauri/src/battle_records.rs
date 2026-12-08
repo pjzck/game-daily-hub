@@ -1,6 +1,7 @@
 use crate::{
     accounts::{Credentials, Game, Role, now},
     community::{self, number},
+    progress::{ProgressSink, emit},
 };
 use reqwest::Client;
 use serde::Serialize;
@@ -66,18 +67,30 @@ struct Metric {
     value: String,
 }
 
+fn mode_label(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Theater => "幻想真境剧诗",
+        Mode::StygianOnslaught => "幽境危战",
+        Mode::AnomalyArbitration => "异相仲裁",
+    }
+}
+
 pub async fn fetch(
     client: &Client,
     credentials: &Credentials,
     role: &Role,
+    progress: &ProgressSink,
 ) -> Result<BattleRecords, String> {
     let modes: &[Mode] = match role.game {
         Game::Genshin => &[Mode::Theater, Mode::StygianOnslaught],
         Game::Starrail => &[Mode::AnomalyArbitration],
         _ => return Err("该游戏暂未接入战绩查询。".into()),
     };
-    let mut records = Vec::with_capacity(modes.len());
-    for &mode in modes {
+    let total = modes.len();
+    let mut records = Vec::with_capacity(total);
+    for (idx, &mode) in modes.iter().enumerate() {
+        let label = mode_label(mode);
+        emit(progress, idx, total, format!("正在读取 {label}"));
         let (path, params): (_, &[(&str, &str)]) = match mode {
             Mode::Theater => (
                 "genshin/api/role_combat",
@@ -93,6 +106,7 @@ pub async fn fetch(
             mode,
             outcome: result.unwrap_or_else(|message| Outcome::Error { message }),
         });
+        emit(progress, idx + 1, total, format!("已完成 {label}"));
     }
     Ok(BattleRecords {
         fetched_at: now(),

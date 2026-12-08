@@ -6,12 +6,18 @@ mod battle_records;
 mod characters;
 mod community;
 mod gacha;
+mod game_updates;
 mod genshin_wishes;
+mod ledger;
 mod miyoushe_login;
 mod mumu;
+#[cfg(windows)]
+mod process_monitor;
+mod progress;
 mod protected;
 mod reminders;
 mod starrail_warps;
+mod storage;
 
 use tauri::Manager;
 
@@ -28,10 +34,23 @@ fn main() {
                 Some(path) => std::path::PathBuf::from(path),
                 None => app.path().app_local_data_dir()?,
             };
-            app.manage(gacha::GachaStore::new(&directory));
-            app.manage(automation_tools::LaunchSettings::new(&directory));
+            let database = storage::open(&directory)?;
+            app.manage(gacha::GachaStore::new(database.clone()));
+            app.manage(ledger::LedgerStore(database.clone()));
+            app.manage(automation_tools::LaunchSettings::new(database.clone()));
             app.manage(miyoushe_login::QrLogin::default());
-            app.manage(accounts::AccountStore::open(directory)?);
+            app.manage(accounts::AccountStore::new(database)?);
+            #[cfg(windows)]
+            {
+                app.manage(mumu::InstanceMonitor::default());
+                mumu::monitor_instances(app.handle().clone());
+                tauri::async_runtime::spawn(async {
+                    loop {
+                        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+                        process_monitor::observe_exits();
+                    }
+                });
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -50,17 +69,24 @@ fn main() {
             miyoushe_login::finish_miyoushe_login,
             miyoushe_login::cancel_miyoushe_login,
             mumu::list_mumu_instances,
+            mumu::check_mumu_instance_processes,
             mumu::start_mumu_instance,
             automation_tools::list_automation_tools,
+            automation_tools::check_launcher_processes,
             automation_tools::launch_automation_tool,
             automation_tools::choose_launch_path,
             automation_tools::reset_launch_path,
+            game_updates::check_game_update,
+            game_updates::open_game_launcher,
             reminders::fetch_reminders,
             gacha::list_gacha,
             gacha::import_gacha,
             gacha::sync_genshin_wishes,
             gacha::sync_starrail_warps,
             gacha::gacha_page,
+            ledger::list_ledger_entries,
+            ledger::save_ledger_entry,
+            ledger::delete_ledger_entry,
         ])
         .run(tauri::generate_context!())
         .expect("Game Daily Hub failed to start");

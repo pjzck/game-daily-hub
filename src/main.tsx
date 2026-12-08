@@ -1,31 +1,38 @@
 import { invoke } from "@tauri-apps/api/core";
-import { ArrowUpDown, Bell, CircleAlert, LayoutGrid, Link2, Monitor, Plus, RefreshCw, Sparkles, UsersRound } from "lucide-react";
-import { useEffect, useState, type ReactNode } from "react";
+import { ArrowUpDown, Bell, CheckCircle2, CircleAlert, LayoutGrid, Link2, Monitor, Plus, ReceiptText, RefreshCw, Sparkles, UsersRound } from "lucide-react";
+import { useEffect, useState } from "react";
 import { createRoot } from "react-dom/client";
 import { AccountCard, AccountDialog, AccountMemoDialog, Modal, NoAccounts } from "./Accounts";
 import { BattleRecordsDialog } from "./BattleRecords";
 import { CharactersDialog } from "./Characters";
 import { Devices } from "./Devices";
 import { Gacha, type GachaTarget } from "./Gacha";
+import { Ledger } from "./Ledger";
+import { createProgressChannel, formatProgressLabel, InlineProgress, type Progress } from "./progress";
 import { ReminderNotice, RemindersPage, useReminders } from "./Reminders";
 import { errorMessage, games, type Account, type Game } from "./model";
 import "./styles.css";
 
-type View = "accounts" | "devices" | "gacha" | "reminders";
+type View = "accounts" | "devices" | "gacha" | "ledger" | "reminders";
 type FollowFilter = "all" | "followed" | "unfollowed";
 type VisibilityFilter = "visible" | "all" | "hidden";
 type CardChange = { type: "follow"; followed: boolean } | { type: "move"; targetId: string } | { type: "visibility"; hidden: boolean };
 const pages = [
   { id: "accounts", title: "账号总览", Icon: LayoutGrid },
-  { id: "gacha", title: "抽卡记录", Icon: Sparkles },
-  { id: "reminders", title: "到期提醒", Icon: Bell },
   { id: "devices", title: "设备与工具", Icon: Monitor },
+  { id: "ledger", title: "游戏记账本", Icon: ReceiptText },
+  { id: "reminders", title: "到期提醒", Icon: Bell },
+  { id: "gacha", title: "抽卡记录", Icon: Sparkles },
 ] as const;
 
-function Summary({ icon, label, count, tone }: { icon: ReactNode; label: string; count: number; tone: string }) {
-  return <div className="summary-card">
-    <span className={"summary-icon " + tone}>{icon}</span>
-    <div><p>{label}</p><strong>{count}</strong></div>
+function AccountSkeletons() {
+  return <div className="account-grid" role="status" aria-label="正在读取本地账号">
+    {[0, 1, 2].map(index => <div className="panel account-card skeleton-card" key={index} aria-hidden="true">
+      <div className="skeleton-shimmer skeleton-line medium" />
+      <div className="skeleton-shimmer skeleton-line short" />
+      <div className="skeleton-shimmer skeleton-block" />
+      <div className="skeleton-shimmer skeleton-line short" />
+    </div>)}
   </div>;
 }
 
@@ -42,6 +49,7 @@ function App() {
   const [gachaTarget, setGachaTarget] = useState<GachaTarget | null>(null);
   const [loading, setLoading] = useState(true);
   const [refreshing, setRefreshing] = useState<{ id?: string } | null>(null);
+  const [refreshProgress, setRefreshProgress] = useState<Progress | null>(null);
   const [error, setError] = useState("");
   const [editing, setEditing] = useState<Account | null>();
   const [memoAccount, setMemoAccount] = useState<Account>();
@@ -78,15 +86,18 @@ function App() {
   async function refresh(id?: string) {
     if (accountBusy) return;
     setRefreshing({ id });
+    setRefreshProgress(null);
     setError("");
     try {
+      const onProgress = createProgressChannel(setRefreshProgress);
       setAccounts(await (id
-        ? invoke<Account[]>("refresh_account", { id })
-        : invoke<Account[]>("refresh_accounts")));
+        ? invoke<Account[]>("refresh_account", { id, onProgress })
+        : invoke<Account[]>("refresh_accounts", { onProgress })));
     } catch (reason) {
       setError(errorMessage(reason));
     } finally {
       setRefreshing(null);
+      setRefreshProgress(null);
     }
   }
 
@@ -149,34 +160,68 @@ function App() {
       <div className="sidebar-footer"><span className="indicator" />本地工作区</div>
     </aside>
     <main className="main">
-      {view === "devices" ? <Devices /> : view === "gacha" ? <Gacha accounts={accounts} target={gachaTarget} /> :
-        view === "reminders" ? <RemindersPage data={reminders} /> : <>
+      <div hidden={view !== "devices"}><Devices active={view === "devices"} /></div>
+      {view === "devices" ? null : view === "gacha" ? <Gacha accounts={accounts} target={gachaTarget} /> :
+        view === "ledger" ? <Ledger /> : view === "reminders" ? <RemindersPage data={reminders} /> : <>
         <header className="page-header">
           <div><h1>账号总览</h1><p className="muted">角色资料与每日状态</p></div>
           <div className="page-actions">
-            <button className="button secondary" onClick={() => void refresh()} disabled={!linked.length || accountBusy}>
-              <RefreshCw size={17} className={refreshing && !refreshing.id ? "spin" : undefined} />{refreshing && !refreshing.id ? "刷新中…" : "刷新全部"}
+            <button className="button secondary tabular" onClick={() => void refresh()} disabled={!linked.length || accountBusy}>
+              <RefreshCw size={17} className={refreshing && !refreshing.id ? "spin" : undefined} />
+              {refreshing && !refreshing.id ? formatProgressLabel(refreshProgress, "刷新中…", "刷新中") : "刷新全部"}
             </button>
             <button className="button primary" onClick={() => setEditing(null)} disabled={accountBusy}><Plus size={18} />添加账号</button>
           </div>
         </header>
+        {refreshing && !refreshing.id && (
+          <InlineProgress progress={refreshProgress} fallback="正在同步米游社账号状态…" />
+        )}
         <ReminderNotice entries={reminders.expiring} open={() => setView("reminders")} />
         {error && <div className="notice error" role="alert">{error}<button className="text-button" onClick={loadAccounts}>重新读取</button></div>}
-        <div className="summaries">
-          <Summary icon={<UsersRound size={20} />} label="账号" count={accounts.length} tone="violet" />
-          <Summary icon={<Link2 size={20} />} label="已连接米游社" count={linked.length} tone="teal" />
-          <Summary icon={<CircleAlert size={20} />} label="待处理" count={issues.length} tone="amber" />
+        <div className="overview-bar">
+          <section className="panel overview-primary" aria-label="账号规模">
+            <div>
+              <div className="overview-primary-main">
+                <UsersRound size={19} className="muted" aria-hidden="true" />
+                <strong>{accounts.length}</strong>
+                <span className="muted small">个游戏账号</span>
+              </div>
+              <div className="overview-primary-meta">
+                <span><Link2 size={13} aria-hidden="true" style={{ verticalAlign: "-2px", marginRight: 4 }} />已连接米游社 {linked.length}</span>
+                <span>手动记录 {accounts.length - linked.length}</span>
+              </div>
+            </div>
+            {accounts.length > 0 && <div className="overview-ratio" aria-hidden="true">
+              <span className="small muted tabular">在线同步 {Math.round((linked.length / accounts.length) * 100)}%</span>
+              <div className="overview-ratio-track">
+                <div className="overview-ratio-fill" style={{ width: `${Math.round((linked.length / accounts.length) * 100)}%` }} />
+              </div>
+            </div>}
+          </section>
+          <section className="panel overview-status" aria-label="连接状态">
+            <div className="overview-status-info">
+              <span className={"overview-status-icon " + (issues.length > 0 ? "warning" : linked.length > 0 ? "good" : "neutral")}>
+                {issues.length > 0 ? <CircleAlert size={18} aria-hidden="true" /> : <CheckCircle2 size={18} aria-hidden="true" />}
+              </span>
+              <div>
+                <strong>{issues.length > 0 ? `${issues.length} 个连接待处理` : linked.length > 0 ? "米游社连接正常" : "本地工作区就绪"}</strong>
+                <p>{issues.length > 0 ? "部分角色需刷新或重新扫码" : linked.length > 0 ? "所有已绑角色可随时同步便笺" : "点击右上角添加账号开始使用"}</p>
+              </div>
+            </div>
+          </section>
         </div>
-        <div className="section-heading"><h2>账号卡片</h2>
-          {accounts.length > 0 && <div className="card-controls">
+        <div className="section-heading"><h2>账号卡片</h2></div>
+        {accounts.length > 0 && <div className="filter-bar">
+          <div className="pill-group" role="group" aria-label="筛选游戏">
+            <button type="button" className="pill-button" aria-pressed={filter === "all"} onClick={() => setFilter("all")}>全部</button>
+            {Object.entries(games).map(([key, game]) => <button key={key} type="button" className="pill-button"
+              aria-pressed={filter === key} onClick={() => setFilter(key as Game)}>{game.name}</button>)}
+          </div>
+          <div className="card-controls">
             <select aria-label="筛选关注状态" value={followFilter} onChange={event => setFollowFilter(event.target.value as FollowFilter)}>
               <option value="all">全部关注状态</option>
               <option value="followed">已关注</option>
               <option value="unfollowed">未关注</option>
-            </select>
-            <select aria-label="筛选游戏" value={filter} onChange={event => setFilter(event.target.value as Game | "all")}>
-              <option value="all">全部游戏</option>
-              {Object.entries(games).map(([key, game]) => <option value={key} key={key}>{game.name}</option>)}
             </select>
             <select aria-label="筛选卡片显示状态" value={visibility} onChange={event => setVisibility(event.target.value as VisibilityFilter)}>
               <option value="visible">已显示</option>
@@ -188,11 +233,11 @@ function App() {
                 endDrag();
                 setArranging(value => !value);
               }}>
-              <ArrowUpDown size={16} />{arranging ? "完成排序" : "调整顺序"}
+              <ArrowUpDown size={15} />{arranging ? "完成排序" : "调整顺序"}
             </button>
-          </div>}
-        </div>
-        {loading ? <p className="notice" role="status">正在读取本地账号…</p> :
+          </div>
+        </div>}
+        {loading ? <AccountSkeletons /> :
           accounts.length === 0 ? <NoAccounts add={() => setEditing(null)} /> :
           displayed.length === 0 ? <div className="notice">当前筛选下没有账号。
             {visibility === "visible" && hiddenCount > 0 && <button className="text-button" type="button" onClick={() => {
@@ -212,7 +257,9 @@ function App() {
               });
               const supportsGameRecords = account.role.uid && (account.role.game === "genshin" || account.role.game === "starrail");
               const linkedGame = supportsGameRecords && account.source === "miyoushe" && account.connection;
-              return <AccountCard key={account.id} account={account} busy={accountBusy} refreshing={refreshing?.id === account.id}
+              return <AccountCard key={account.id} index={index} account={account} busy={accountBusy}
+                refreshing={refreshing?.id === account.id}
+                refreshProgress={refreshing?.id === account.id ? refreshProgress : null}
                 order={arranging ? {
                   earlier: move(displayed[index - 1]),
                   later: move(displayed[index + 1]),

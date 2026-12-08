@@ -19,16 +19,23 @@
     "allow-finish-miyoushe-login",
     "allow-cancel-miyoushe-login",
     "allow-list-mumu-instances",
+    "allow-check-mumu-instance-processes",
     "allow-start-mumu-instance",
     "allow-list-automation-tools",
+    "allow-check-launcher-processes",
     "allow-launch-automation-tool",
     "allow-choose-launch-path",
     "allow-reset-launch-path",
+    "allow-check-game-update",
+    "allow-open-game-launcher",
     "allow-fetch-reminders",
     "allow-list-gacha",
     "allow-import-gacha",
     "allow-sync-genshin-wishes",
     "allow-sync-starrail-warps",
-    "allow-gacha-page"
+    "allow-gacha-page",
+    "allow-list-ledger-entries",
+    "allow-save-ledger-entry",
+    "allow-delete-ledger-entry"
   ]
 }

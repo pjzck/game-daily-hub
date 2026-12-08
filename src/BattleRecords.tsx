@@ -3,6 +3,7 @@ import { RefreshCw } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Modal } from "./Accounts";
 import { dateTime, errorMessage, games, type Account } from "./model";
+import { createProgressChannel, formatProgressLabel, InlineProgress, type Progress } from "./progress";
 
 const modes = {
   theater: "幻想真境剧诗",
@@ -75,16 +76,19 @@ function ModeSection({ record }: { record: ModeRecord }) {
 export function BattleRecordsDialog({ account, close }: { account: Account; close: () => void }) {
   const [records, setRecords] = useState<BattleRecords | null>(null);
   const [loading, setLoading] = useState(true);
+  const [progress, setProgress] = useState<Progress | null>(null);
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
   const id = account.id;
 
   useEffect(() => {
     let active = true;
-    void invoke<BattleRecords>("get_battle_records", { id })
+    setProgress(null);
+    const onProgress = createProgressChannel(value => { if (active) setProgress(value); });
+    void invoke<BattleRecords>("get_battle_records", { id, onProgress })
       .then(result => { if (active) setRecords(result); })
       .catch(reason => { if (active) setError(errorMessage(reason)); })
-      .finally(() => { if (active) setLoading(false); });
+      .finally(() => { if (active) { setLoading(false); setProgress(null); } });
     return () => { active = false; };
   }, [id, revision]);
 
@@ -94,13 +98,16 @@ export function BattleRecordsDialog({ account, close }: { account: Account; clos
         <p className="small muted">{games[account.role.game].name} · {account.role.serverName} · UID {account.role.uid}</p>
         {records && <p className="small muted">查询于 {dateTime.format(records.fetchedAt * 1000)}</p>}
       </div>
-      <button type="button" className="button secondary" disabled={loading} onClick={() => {
+      <button type="button" className="button secondary tabular" disabled={loading} onClick={() => {
         setLoading(true);
+        setProgress(null);
         setError("");
         setRevision(value => value + 1);
-      }}><RefreshCw size={15} className={loading ? "spin" : undefined} />{loading ? "查询中…" : "刷新战绩"}</button>
+      }}><RefreshCw size={15} className={loading ? "spin" : undefined} />
+        {loading ? formatProgressLabel(progress, "查询中…", "查询中") : "刷新战绩"}
+      </button>
     </div>
-    {loading && <p className="small muted" role="status">正在从米游社读取战绩…</p>}
+    {loading && <InlineProgress progress={progress} fallback="正在从米游社读取战绩…" />}
     {error && <p className="notice error" role="alert">{error}</p>}
     <div className="battle-records" aria-busy={loading}>
       {records?.modes.map(record => <ModeSection key={record.mode} record={record} />)}

@@ -1,18 +1,18 @@
 use crate::{
     accounts::{AccountStore, Game, Role},
-    genshin_wishes, starrail_warps,
+    genshin_wishes,
+    progress::{Progress, ProgressSink, channel_sink, emit},
+    starrail_warps,
+    storage::Database,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::{
-    collections::{BTreeMap, HashSet},
-    fs,
-    io::{ErrorKind, Write},
-    path::{Path, PathBuf},
-};
-use tauri::State;
+use std::collections::BTreeMap;
+use tauri::{State, ipc::Channel};
 use tokio::sync::Mutex;
 use uuid::Uuid;
+
+pub(crate) mod storage;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -33,6 +33,27 @@ struct Archive {
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
+pub struct FiveStarHit {
+    pub(super) name: String,
+    pub(super) pity: usize,
+    pub(super) time: String,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PoolSummary {
+    pub(super) pool: String,
+    pub(super) total: usize,
+    pub(super) five_star: usize,
+    pub(super) four_star: usize,
+    pub(super) known_rank: usize,
+    pub(super) pity: usize,
+    pub(super) average_pity: Option<f64>,
+    pub(super) five_stars: Vec<FiveStarHit>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Summary {
     game: Game,
     uid: String,
@@ -40,6 +61,7 @@ pub struct Summary {
     five_star: usize,
     known_rank: usize,
     pools: BTreeMap<String, usize>,
+    pool_stats: Vec<PoolSummary>,
 }
 
 #[derive(Serialize)]
@@ -57,65 +79,38 @@ pub struct Imported {
 }
 
 pub struct GachaStore {
-    path: PathBuf,
-    operation: Mutex<()>,
+    database: Database,
     online_sync: Mutex<()>,
 }
 
 impl GachaStore {
-    pub fn new(directory: &Path) -> Self {
+    pub(crate) fn new(database: Database) -> Self {
         Self {
-            path: directory.join("gacha.json"),
-            operation: Mutex::new(()),
+            database,
             online_sync: Mutex::new(()),
         }
     }
 
-    fn read(&self) -> Result<Vec<Archive>, String> {
-        match fs::read(&self.path) {
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|_| "本地抽卡文件无法读取，请检查 gacha.json。".into()),
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(Vec::new()),
-            Err(_) => Err("无法访问本地抽卡文件。".into()),
-        }
+    async fn summaries(&self) -> Result<Vec<Summary>, String> {
+        self.database
+            .run(|connection| storage::summaries(connection))
+            .await
     }
 
-    fn save(&self, archives: &[Archive]) -> Result<(), String> {
-        let parent = self.path.parent().expect("archive file has a parent");
-        let error = |_| "无法保存抽卡记录，请检查目录权限和磁盘空间。".to_string();
-        fs::create_dir_all(parent).map_err(error)?;
-        let mut file = tempfile::NamedTempFile::new_in(parent).map_err(error)?;
-        serde_json::to_writer(&mut file, archives).map_err(|_| "无法写入抽卡记录。")?;
-        file.flush().map_err(error)?;
-        file.as_file().sync_all().map_err(error)?;
-        file.persist(&self.path)
-            .map_err(|_| "无法替换本地抽卡文件。")?;
-        Ok(())
+    async fn page(
+        &self,
+        game: Game,
+        uid: String,
+        pool: Option<String>,
+        min_rank: Option<u8>,
+        offset: usize,
+    ) -> Result<Page, String> {
+        self.database
+            .run(move |connection| {
+                storage::page(connection, game, &uid, pool.as_deref(), min_rank, offset)
+            })
+            .await
     }
-}
-
-fn summarize(archives: &[Archive]) -> Vec<Summary> {
-    archives
-        .iter()
-        .map(|archive| {
-            let mut pools = BTreeMap::new();
-            let mut five_star = 0;
-            let mut known_rank = 0;
-            for pull in &archive.pulls {
-                *pools.entry(pull.pool.clone()).or_insert(0) += 1;
-                five_star += usize::from(pull.rank == Some(5));
-                known_rank += usize::from(pull.rank.is_some());
-            }
-            Summary {
-                game: archive.game,
-                uid: archive.uid.clone(),
-                total: archive.pulls.len(),
-                five_star,
-                known_rank,
-                pools,
-            }
-        })
-        .collect()
 }
 
 fn field(value: &Value, max: usize) -> Option<String> {
@@ -199,8 +194,7 @@ fn parse_export(data: &Value) -> Result<(Vec<Archive>, usize), String> {
 
 #[tauri::command]
 pub async fn list_gacha(store: State<'_, GachaStore>) -> Result<Vec<Summary>, String> {
-    let _guard = store.operation.lock().await;
-    Ok(summarize(&store.read()?))
+    store.summaries().await
 }
 
 #[tauri::command]
@@ -208,28 +202,34 @@ pub async fn import_gacha(
     content: String,
     store: State<'_, GachaStore>,
 ) -> Result<Imported, String> {
+    import_json(&store, &content).await
+}
+
+async fn import_json(store: &GachaStore, content: &str) -> Result<Imported, String> {
     if content.len() > 20 * 1024 * 1024 {
         return Err("请选择 20 MB 以内的抽卡记录文件。".into());
     }
     let parsed = serde_json::from_str(content.trim_start_matches('\u{feff}'))
         .map_err(|_| "无法解析 JSON 文件。")?;
     let (imported, skipped) = parse_export(&parsed)?;
-    merge_archives(&store, imported, skipped).await
+    merge_archives(store, imported, skipped).await
 }
 
 #[tauri::command]
 pub async fn sync_genshin_wishes(
     id: Uuid,
+    on_progress: Channel<Progress>,
     accounts: State<'_, AccountStore>,
     store: State<'_, GachaStore>,
 ) -> Result<Imported, String> {
-    sync_wishes(&accounts, &store, id).await
+    sync_wishes(&accounts, &store, id, &channel_sink(on_progress)).await
 }
 
 pub(crate) async fn sync_wishes(
     accounts: &AccountStore,
     store: &GachaStore,
     id: Uuid,
+    progress: &ProgressSink,
 ) -> Result<Imported, String> {
     let _sync = store
         .online_sync
@@ -239,7 +239,8 @@ pub(crate) async fn sync_wishes(
     if role.game != Game::Genshin {
         return Err("同步祈愿适用于已连接米游社的原神账号。".into());
     }
-    let pulls = genshin_wishes::fetch(&accounts.client, &role, &credentials).await?;
+    let pulls = genshin_wishes::fetch(&accounts.client, &role, &credentials, progress).await?;
+    emit(progress, 5, 5, "正在写入本地记录");
     let archive = Archive {
         game: Game::Genshin,
         uid: role.uid,
@@ -251,16 +252,18 @@ pub(crate) async fn sync_wishes(
 #[tauri::command]
 pub async fn sync_starrail_warps(
     uid: String,
+    on_progress: Channel<Progress>,
     accounts: State<'_, AccountStore>,
     store: State<'_, GachaStore>,
 ) -> Result<Imported, String> {
-    sync_warps(&accounts.client, &store, &uid).await
+    sync_warps(&accounts.client, &store, &uid, &channel_sink(on_progress)).await
 }
 
 async fn sync_warps(
     client: &reqwest::Client,
     store: &GachaStore,
     uid: &str,
+    progress: &ProgressSink,
 ) -> Result<Imported, String> {
     if uid.is_empty() || uid.len() > 24 || !uid.bytes().all(|byte| byte.is_ascii_digit()) {
         return Err("请选择有效的崩铁 UID。".into());
@@ -269,10 +272,12 @@ async fn sync_warps(
         .online_sync
         .try_lock()
         .map_err(|_| "已有抽卡记录正在同步，请稍后再试。")?;
+    emit(progress, 0, 6, "正在读取本地跃迁缓存");
     let history = tauri::async_runtime::spawn_blocking(starrail_warps::find_history)
         .await
         .map_err(|_| "无法读取崩铁客户端的跃迁历史缓存。")??;
-    let pulls = starrail_warps::fetch(client, &history, uid).await?;
+    let pulls = starrail_warps::fetch(client, &history, uid, progress).await?;
+    emit(progress, 6, 6, "正在写入本地记录");
     let archive = Archive {
         game: Game::Starrail,
         uid: uid.to_owned(),
@@ -305,59 +310,16 @@ async fn merge_archives(
     imported: Vec<Archive>,
     skipped: usize,
 ) -> Result<Imported, String> {
-    let _guard = store.operation.lock().await;
-    let mut archives = store.read()?;
-    let mut added = 0;
-    let mut duplicates = 0;
-    for incoming in imported
-        .into_iter()
-        .filter(|archive| !archive.pulls.is_empty())
-    {
-        let archive = match archives
-            .iter()
-            .position(|entry| entry.game == incoming.game && entry.uid == incoming.uid)
-        {
-            Some(index) => &mut archives[index],
-            None => {
-                archives.push(Archive {
-                    game: incoming.game,
-                    uid: incoming.uid,
-                    pulls: Vec::new(),
-                });
-                archives.last_mut().expect("just pushed archive")
-            }
-        };
-        let mut ids: HashSet<String> = archive.pulls.iter().map(|pull| pull.id.clone()).collect();
-        for pull in incoming.pulls {
-            if ids.insert(pull.id.clone()) {
-                archive.pulls.push(pull);
-                added += 1;
-            } else {
-                duplicates += 1;
-            }
-        }
-        archive.pulls.sort_by(|a, b| {
-            b.time
-                .cmp(&a.time)
-                .then_with(|| b.id.len().cmp(&a.id.len()))
-                .then_with(|| b.id.cmp(&a.id))
-        });
-    }
-    if added > 0 {
-        store.save(&archives)?;
-    }
-    Ok(Imported {
-        archives: summarize(&archives),
-        added,
-        duplicates,
-        skipped,
-    })
+    store
+        .database
+        .run(move |connection| storage::merge(connection, &imported, skipped))
+        .await
 }
 
 #[cfg(test)]
 pub(crate) async fn check_wish_sync(accounts: &AccountStore, id: Uuid) -> (usize, usize) {
     let directory = tempfile::tempdir().expect("isolated wish archive");
-    let store = GachaStore::new(directory.path());
+    let store = GachaStore::new(crate::storage::open(directory.path()).unwrap());
     let (role, _) = accounts.linked_session(id).await.expect("read linked role");
     let imported = serde_json::json!({"hk4e": [{ "uid": role.uid, "list": [{
         "id": "1", "gacha_type": "301", "name": "本地历史示例", "time": "2020-10-01 00:00:00"
@@ -366,19 +328,23 @@ pub(crate) async fn check_wish_sync(accounts: &AccountStore, id: Uuid) -> (usize
     merge_archives(&store, archives, skipped)
         .await
         .expect("seed local history");
-    let first = sync_wishes(accounts, &store, id)
+    let first = sync_wishes(accounts, &store, id, &crate::progress::noop_sink())
         .await
         .expect("first live wish sync");
-    let second = sync_wishes(accounts, &store, id)
+    let second = sync_wishes(accounts, &store, id, &crate::progress::noop_sink())
         .await
         .expect("second live wish sync");
     assert_eq!(second.added, 0);
     assert_eq!(second.duplicates, first.added + first.duplicates);
-    let saved = store.read().expect("read merged wish history");
+    let saved = store.summaries().await.expect("read merged wish history");
     assert_eq!(saved.len(), 1);
     assert_eq!(saved[0].uid, role.uid);
-    assert_eq!(saved[0].pulls.len(), first.added + 1);
-    assert!(saved[0].pulls.iter().any(|pull| pull.id == "1"));
+    assert_eq!(saved[0].total, first.added + 1);
+    let history = store
+        .page(role.game, role.uid, None, None, first.added)
+        .await
+        .unwrap();
+    assert!(history.rows.iter().any(|pull| pull.id == "1"));
     (first.added, second.duplicates)
 }
 
@@ -387,30 +353,11 @@ pub async fn gacha_page(
     game: Game,
     uid: String,
     pool: Option<String>,
+    min_rank: Option<u8>,
     offset: usize,
     store: State<'_, GachaStore>,
 ) -> Result<Page, String> {
-    let _guard = store.operation.lock().await;
-    let archives = store.read()?;
-    let archive = archives
-        .iter()
-        .find(|entry| entry.game == game && entry.uid == uid);
-    let Some(archive) = archive else {
-        return Ok(Page {
-            rows: Vec::new(),
-            total: 0,
-        });
-    };
-    let matching = || {
-        archive
-            .pulls
-            .iter()
-            .filter(|pull| pool.as_ref().is_none_or(|pool| &pull.pool == pool))
-    };
-    Ok(Page {
-        rows: matching().skip(offset).take(50).cloned().collect(),
-        total: matching().count(),
-    })
+    store.page(game, uid, pool, min_rank, offset).await
 }
 
 #[cfg(test)]
@@ -423,28 +370,123 @@ mod starrail_tests {
         tauri::async_runtime::block_on(async {
             let directory = tempfile::tempdir().expect("temporary data directory");
             let accounts = AccountStore::open(directory.path().into()).expect("HTTP client");
-            let store = GachaStore::new(directory.path());
+            let store = GachaStore::new(crate::storage::open(directory.path()).unwrap());
             let uid = starrail_warps::current_uid(&accounts.client)
                 .await
                 .expect("live history record UID");
-            let first = sync_warps(&accounts.client, &store, &uid)
+            let first = sync_warps(&accounts.client, &store, &uid, &crate::progress::noop_sink())
                 .await
                 .expect("first live warp sync");
             assert!(first.added > 0, "test requires at least one warp record");
-            let second = sync_warps(&accounts.client, &store, &uid)
+            let second = sync_warps(&accounts.client, &store, &uid, &crate::progress::noop_sink())
                 .await
                 .expect("repeat live warp sync");
             assert_eq!(second.added, 0, "repeat sync must not duplicate records");
             assert!(second.duplicates >= first.added);
-            let archives = store.read().expect("persisted warp archive");
+            let archives = store.summaries().await.expect("persisted warp archive");
             assert!(
                 archives.len() == 1 && archives[0].game == Game::Starrail && archives[0].uid == uid
             );
-            assert_eq!(archives[0].pulls.len(), first.added);
+            assert_eq!(archives[0].total, first.added);
             println!(
                 "Star Rail: {} saved, {} duplicates on repeat, all pages matched the selected UID",
                 first.added, second.duplicates
             );
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn json_import_deduplicates_per_game_and_uid_and_pages_by_pool() {
+        tauri::async_runtime::block_on(async {
+            let directory = tempfile::tempdir().unwrap();
+            let store = GachaStore::new(crate::storage::open(directory.path()).unwrap());
+            let time = "2026-10-01 12:00:00";
+            let pull = |id, pool, rank| {
+                json!({
+                    "id": id, "gacha_type": pool, "name": "示例", "rank_type": rank, "time": time,
+                })
+            };
+            let large_id = "922337203685477580812";
+            let primary = pull(large_id, "400", "5");
+            let content = json!({
+                "hk4e": [
+                    {"uid": "100000001", "list": [
+                        primary, pull("99", "301", "3"), pull("101", "302", "4"), primary,
+                    ]},
+                    {"uid": "100000002", "list": [primary]},
+                ],
+                "hkrpg": [{"uid": "100000001", "list": [pull(large_id, "11", "5")]}],
+            })
+            .to_string();
+            let imported = import_json(&store, &content).await.unwrap();
+            assert_eq!(
+                (imported.added, imported.duplicates, imported.skipped),
+                (5, 1, 0)
+            );
+            assert_eq!(imported.archives[0].pools["301"], 2);
+            assert_eq!(
+                (
+                    imported.archives[0].known_rank,
+                    imported.archives[0].five_star
+                ),
+                (3, 1)
+            );
+            let duplicate = import_json(&store, &content).await.unwrap();
+            assert_eq!((duplicate.added, duplicate.duplicates), (0, 6));
+
+            let store = GachaStore::new(crate::storage::open(directory.path()).unwrap());
+            let uid = "100000001";
+            let page = store
+                .page(Game::Genshin, uid.into(), None, None, 0)
+                .await
+                .unwrap();
+            assert_eq!(page.total, 3);
+            assert_eq!(
+                page.rows
+                    .iter()
+                    .map(|pull| pull.id.as_str())
+                    .collect::<Vec<_>>(),
+                [large_id, "101", "99"]
+            );
+            let page = store
+                .page(Game::Genshin, uid.into(), Some("301".into()), None, 1)
+                .await
+                .unwrap();
+            assert_eq!(page.total, 2);
+            assert_eq!(page.rows.len(), 1);
+            assert_eq!(page.rows[0].id, "99");
+
+            let five_only = store
+                .page(Game::Genshin, uid.into(), None, Some(5), 0)
+                .await
+                .unwrap();
+            assert_eq!(five_only.total, 1);
+            assert_eq!(five_only.rows[0].id, large_id);
+
+            let four_plus = store
+                .page(Game::Genshin, uid.into(), None, Some(4), 0)
+                .await
+                .unwrap();
+            assert_eq!(four_plus.total, 2);
+
+            let summaries = store.summaries().await.unwrap();
+            let pool301 = summaries[0]
+                .pool_stats
+                .iter()
+                .find(|stat| stat.pool == "301")
+                .expect("pool 301 stats");
+            assert_eq!(pool301.total, 2);
+            assert_eq!(pool301.five_star, 1);
+            assert_eq!(pool301.pity, 0);
+            assert_eq!(pool301.average_pity, Some(2.0));
+            assert_eq!(pool301.five_stars.len(), 1);
+            assert_eq!(pool301.five_stars[0].pity, 2);
         });
     }
 }
