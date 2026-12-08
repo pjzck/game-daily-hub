@@ -5,7 +5,16 @@ import { EmptyState, GameMark } from "./Accounts";
 import { ActivityCalendar } from "./ActivityCalendar";
 import { errorMessage, games, type Game } from "./model";
 import { createProgressChannel, formatProgressLabel, InlineProgress, type Progress } from "./progress";
-import { day, deadlineFormat, kindNames, type Kind, type Reminder, type ReminderEntry } from "./reminderSchedule";
+import {
+  classifyReminder,
+  day,
+  deadlineFormat,
+  kindNames,
+  type Kind,
+  type Reminder,
+  type ReminderEntry,
+  type SubCategory,
+} from "./reminderSchedule";
 
 const cacheKey = "game-daily-hub-reminders-v2";
 
@@ -223,22 +232,25 @@ function UrgentStrip({ entries, now }: { entries: ReminderEntry[]; now: number }
       <span className="small tabular">{entries.length} 项</span>
     </div>
     <div className="reminder-urgent-grid">
-      {entries.map(entry => (
-        <div className="reminder-urgent-item" key={`${entry.game}-${entry.kind}-${entry.title}-${entry.endAt}`}>
-          <GameMark game={entry.game} />
-          <div className="reminder-urgent-info">
-            <div className="reminder-item-top">
-              <span className="reminder-kind-tag" data-kind={entry.kind}>{kindNames[entry.kind]}</span>
-              <strong title={entry.title}>{entry.title}</strong>
+      {entries.map(entry => {
+        const sub = classifyReminder(entry);
+        return (
+          <div className="reminder-urgent-item" data-tone={sub.tone} key={`${entry.game}-${entry.kind}-${entry.title}-${entry.endAt}`}>
+            <GameMark game={entry.game} />
+            <div className="reminder-urgent-info">
+              <div className="reminder-item-top">
+                <span className="subcat-tag" data-tone={sub.tone}>{sub.label}</span>
+                <strong title={entry.title}>{entry.title}</strong>
+              </div>
+              {entry.detail && <p className="small reminder-detail">{entry.detail}</p>}
             </div>
-            {entry.detail && <p className="small reminder-detail">{entry.detail}</p>}
+            <div className="reminder-time">
+              <span className="status-pill warning">{remaining(entry.endAt - now)}</span>
+              <p className="small muted mono">{deadlineFormat.format(entry.endAt * 1000)} 截止</p>
+            </div>
           </div>
-          <div className="reminder-time">
-            <span className="status-pill warning">{remaining(entry.endAt - now)}</span>
-            <p className="small muted mono">{deadlineFormat.format(entry.endAt * 1000)} 截止</p>
-          </div>
-        </div>
-      ))}
+        );
+      })}
     </div>
   </section>;
 }
@@ -317,6 +329,7 @@ function GameBoards({
           {showPools && (
             <ReminderColumn
               title="当期卡池"
+              columnKind="pool"
               icon={<Sparkles size={14} aria-hidden="true" />}
               entries={pools}
               emptyText="暂无当期卡池"
@@ -326,6 +339,7 @@ function GameBoards({
           {showActivities && (
             <ReminderColumn
               title="限时活动"
+              columnKind="activity"
               icon={<CalendarDays size={14} aria-hidden="true" />}
               entries={activities}
               emptyText="暂无限时活动"
@@ -338,46 +352,70 @@ function GameBoards({
   </div>;
 }
 
+function groupBySubCategory(entries: ReminderEntry[]): { sub: SubCategory; items: ReminderEntry[] }[] {
+  const map = new Map<string, { sub: SubCategory; items: ReminderEntry[] }>();
+  for (const entry of entries) {
+    const sub = classifyReminder(entry);
+    const existing = map.get(sub.key);
+    if (existing) existing.items.push(entry);
+    else map.set(sub.key, { sub, items: [entry] });
+  }
+  return [...map.values()].sort((left, right) => left.sub.order - right.sub.order);
+}
+
 function ReminderColumn({
   title,
+  columnKind,
   icon,
   entries,
   emptyText,
   now,
 }: {
   title: string;
+  columnKind: Kind;
   icon: ReactNode;
   entries: ReminderEntry[];
   emptyText: string;
   now: number;
 }) {
+  const groups = groupBySubCategory(entries);
   return <div className="reminder-column">
-    <div className="reminder-column-head">
+    <div className="reminder-column-head" data-column-kind={columnKind}>
       <span className="reminder-column-title">{icon}<h3>{title}</h3></span>
       <span className="small muted tabular">{entries.length}</span>
     </div>
-    {entries.length > 0 ? (
-      <ul className="reminder-column-list">
-        {entries.map(entry => {
-          const { active, urgent, tone, status } = deadlineMeta(entry, now);
-          return <li className="reminder-item" key={`${entry.game}-${entry.kind}-${entry.title}-${entry.endAt}`}
-            data-urgent={urgent || undefined}>
-            <div className="reminder-item-main">
-              <div className="reminder-item-top">
-                <strong>{entry.title}</strong>
-                {!active && <span className="reminder-kind-tag" data-kind="upcoming">即将开启</span>}
-              </div>
-              {entry.detail && <p className="small reminder-detail">{entry.detail}</p>}
-              <p className="small muted mono reminder-item-deadline">
-                {deadlineFormat.format(entry.endAt * 1000)} 截止
-              </p>
+    {groups.length > 0 ? (
+      <div className="reminder-subgroups">
+        {groups.map(({ sub, items }) => (
+          <div className="reminder-subgroup" key={sub.key}>
+            <div className="reminder-subgroup-head" data-tone={sub.tone}>
+              <span className="subcat-tag" data-tone={sub.tone}>{sub.label}</span>
+              <span className="small muted tabular">{items.length} 项</span>
             </div>
-            <div className="reminder-item-aside">
-              <span className={"status-pill " + tone}>{status}</span>
-            </div>
-          </li>;
-        })}
-      </ul>
+            <ul className="reminder-column-list">
+              {items.map(entry => {
+                const { active, urgent, tone, status } = deadlineMeta(entry, now);
+                return <li className="reminder-item" data-tone={sub.tone} key={`${entry.game}-${entry.kind}-${entry.title}-${entry.endAt}`}
+                  data-urgent={urgent || undefined}>
+                  <div className="reminder-item-main">
+                    <div className="reminder-item-top">
+                      <strong>{entry.title}</strong>
+                      {!active && <span className="reminder-kind-tag" data-kind="upcoming">即将开启</span>}
+                    </div>
+                    {entry.detail && <p className="small reminder-detail">{entry.detail}</p>}
+                    <p className="small muted mono reminder-item-deadline">
+                      {deadlineFormat.format(entry.endAt * 1000)} 截止
+                    </p>
+                  </div>
+                  <div className="reminder-item-aside">
+                    <span className={"status-pill " + tone}>{status}</span>
+                  </div>
+                </li>;
+              })}
+            </ul>
+          </div>
+        ))}
+      </div>
     ) : (
       <p className="small muted reminder-column-empty">{emptyText}</p>
     )}
@@ -453,11 +491,12 @@ function TimelineBuckets({
           <ul>
             {bucket.entries.map(entry => {
               const { urgent: isUrgent, tone, status } = deadlineMeta(entry, now);
+              const sub = classifyReminder(entry);
               return <li key={`${entry.game}-${entry.kind}-${entry.title}-${entry.endAt}`} data-urgent={isUrgent || undefined}>
                 <GameMark game={entry.game} />
                 <div className="reminder-entry">
                   <div className="reminder-item-top">
-                    <span className="reminder-kind-tag" data-kind={entry.kind}>{kindNames[entry.kind]}</span>
+                    <span className="subcat-tag" data-tone={sub.tone}>{sub.label}</span>
                     <strong>{entry.title}</strong>
                   </div>
                   {entry.detail && <p className="small reminder-detail">{entry.detail}</p>}

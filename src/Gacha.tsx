@@ -4,6 +4,7 @@ import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import { EmptyState, GameMark } from "./Accounts";
 import { errorMessage, games, type Account } from "./model";
 import { createProgressChannel, formatProgressLabel, InlineProgress, type Progress } from "./progress";
+import type { SubCategoryTone } from "./reminderSchedule";
 
 type GachaGame = "genshin" | "starrail";
 type ViewMode = "overview" | "records";
@@ -60,6 +61,8 @@ interface ImportResult {
 
 interface PoolConfig {
   name: string;
+  badge: string;
+  tone: SubCategoryTone;
   cap: number;
   soft: number;
   order: number;
@@ -67,24 +70,26 @@ interface PoolConfig {
 
 const poolMeta: Record<GachaGame, Record<string, PoolConfig>> = {
   genshin: {
-    "301": { name: "角色活动祈愿", cap: 90, soft: 74, order: 1 },
-    "302": { name: "武器活动祈愿", cap: 80, soft: 63, order: 2 },
-    "500": { name: "集录祈愿", cap: 90, soft: 74, order: 3 },
-    "200": { name: "常驻祈愿", cap: 90, soft: 74, order: 4 },
-    "100": { name: "新手祈愿", cap: 20, soft: 20, order: 5 },
+    "301": { name: "角色活动祈愿", badge: "角色池", tone: "character", cap: 90, soft: 74, order: 1 },
+    "302": { name: "武器活动祈愿", badge: "武器池", tone: "weapon", cap: 80, soft: 63, order: 2 },
+    "500": { name: "集录祈愿", badge: "集录池", tone: "special", cap: 90, soft: 74, order: 3 },
+    "200": { name: "常驻祈愿", badge: "常驻池", tone: "standard", cap: 90, soft: 74, order: 4 },
+    "100": { name: "新手祈愿", badge: "新手池", tone: "standard", cap: 20, soft: 20, order: 5 },
   },
   starrail: {
-    "11": { name: "角色活动跃迁", cap: 90, soft: 74, order: 1 },
-    "12": { name: "光锥活动跃迁", cap: 80, soft: 66, order: 2 },
-    "21": { name: "角色联动跃迁", cap: 90, soft: 74, order: 3 },
-    "22": { name: "光锥联动跃迁", cap: 80, soft: 66, order: 4 },
-    "1": { name: "常驻跃迁", cap: 90, soft: 74, order: 5 },
-    "2": { name: "始发跃迁", cap: 50, soft: 50, order: 6 },
+    "11": { name: "角色活动跃迁", badge: "角色池", tone: "character", cap: 90, soft: 74, order: 1 },
+    "12": { name: "光锥活动跃迁", badge: "光锥池", tone: "weapon", cap: 80, soft: 66, order: 2 },
+    "21": { name: "角色联动跃迁", badge: "联动池", tone: "special", cap: 90, soft: 74, order: 3 },
+    "22": { name: "光锥联动跃迁", badge: "联动光锥", tone: "special", cap: 80, soft: 66, order: 4 },
+    "1": { name: "常驻跃迁", badge: "常驻池", tone: "standard", cap: 90, soft: 74, order: 5 },
+    "2": { name: "始发跃迁", badge: "新手池", tone: "standard", cap: 50, soft: 50, order: 6 },
   },
 };
 
 const defaultPoolConfig = (pool: string): PoolConfig => ({
   name: "卡池 " + pool,
+  badge: "其他",
+  tone: "standard",
   cap: 90,
   soft: 74,
   order: 99,
@@ -329,7 +334,10 @@ export function Gacha({ accounts, target }: { accounts: Account[]; target: Gacha
                   <article className="panel gacha-pool-card" data-game={archive.game} key={stat.pool}>
                     <header className="gacha-pool-head">
                       <div>
-                        <h3>{config.name}</h3>
+                        <div className="reminder-item-top">
+                          <span className="subcat-tag" data-tone={config.tone}>{config.badge}</span>
+                          <h3>{config.name}</h3>
+                        </div>
                         <p className="small muted tabular">累计 {stat.total} 抽</p>
                       </div>
                       <button type="button" className="button secondary slot-btn" onClick={() => openPoolRecords(stat.pool)}>
@@ -421,12 +429,15 @@ export function Gacha({ accounts, target }: { accounts: Account[]; target: Gacha
             <tbody>{pageLoading ? [0, 1, 2, 3].map(row => <tr key={row} aria-hidden="true">
               <td colSpan={4}><div className="skeleton-shimmer skeleton-line" /></td>
             </tr>) :
-              page.rows.length ? page.rows.map(row => <tr key={row.id} data-rank={row.rank ?? 0}>
-                <td><strong className={row.rank === 5 ? "gold" : undefined}>{row.name}</strong></td>
-                <td>{poolName(archive.game, row.pool)}</td>
-                <td><span className={"rarity-pill rank-" + (row.rank ?? 0)}>{row.rank ? `${row.rank}★` : "—"}</span></td>
-                <td className="mono">{row.time}</td>
-              </tr>) : <tr><td colSpan={4} className="muted">当前筛选下没有记录</td></tr>}</tbody>
+              page.rows.length ? page.rows.map(row => {
+                const rowConfig = getPoolConfig(archive.game, row.pool);
+                return <tr key={row.id} data-rank={row.rank ?? 0}>
+                  <td><strong className={row.rank === 5 ? "gold" : undefined}>{row.name}</strong></td>
+                  <td><span className="subcat-tag" data-tone={rowConfig.tone}>{rowConfig.name}</span></td>
+                  <td><span className={"rarity-pill rank-" + (row.rank ?? 0)}>{row.rank ? `${row.rank}★` : "—"}</span></td>
+                  <td className="mono">{row.time}</td>
+                </tr>;
+              }) : <tr><td colSpan={4} className="muted">当前筛选下没有记录</td></tr>}</tbody>
           </table>
           <div className="pagination">
             <span className="small muted tabular">{page.total ? (offset + 1) + "–" + Math.min(offset + pageSize, page.total) + " / " + page.total : "0 条"}</span>

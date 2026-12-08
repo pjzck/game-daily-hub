@@ -1126,20 +1126,77 @@ tbody tr:last-child td { border-bottom: 0; }
   border-bottom: 1px solid var(--border);
   background: rgba(248, 249, 251, 0.85);
 }
+.reminder-column-head[data-column-kind="pool"] {
+  background: linear-gradient(90deg, rgba(254, 244, 226, 0.65), rgba(248, 249, 251, 0.85));
+}
+.reminder-column-head[data-column-kind="pool"] .reminder-column-title { color: #9a5b13; }
+.reminder-column-head[data-column-kind="activity"] {
+  background: linear-gradient(90deg, rgba(238, 244, 255, 0.72), rgba(248, 249, 251, 0.85));
+}
+.reminder-column-head[data-column-kind="activity"] .reminder-column-title { color: var(--accent); }
 .reminder-column-title { display: inline-flex; align-items: center; gap: 6px; color: var(--ink-secondary); }
 .reminder-column-title h3 { font-size: 13px; font-weight: 650; color: var(--ink); }
 .reminder-column-list { margin: 0; padding: 0; list-style: none; }
 .reminder-column-empty { padding: 14px; margin: 0; }
+
+/* Cross-game Semantic Sub-Categories */
+[data-tone="character"] { --tone-ink: #9a5b13; --tone-bg: #fef4e2; --tone-border: #e9c88a; --tone-bar: #d4902c; }
+[data-tone="weapon"] { --tone-ink: #245ce0; --tone-bg: #eef4ff; --tone-border: #bfd2fb; --tone-bar: #3b6fe8; }
+[data-tone="special"] { --tone-ink: #0f766e; --tone-bg: #e6f6f4; --tone-border: #a3ddd6; --tone-bar: #169489; }
+[data-tone="standard"] { --tone-ink: #475569; --tone-bg: #f1f5f9; --tone-border: #cbd5e1; --tone-bar: #64748b; }
+[data-tone="endgame"] { --tone-ink: #b4233c; --tone-bg: #fdecef; --tone-border: #f3bcc5; --tone-bar: #d03852; }
+[data-tone="bonus"] { --tone-ink: #0f7b58; --tone-bg: #e7f6f0; --tone-border: #a7dec9; --tone-bar: #14966c; }
+[data-tone="event"] { --tone-ink: #245ce0; --tone-bg: #eef4ff; --tone-border: #bfd2fb; --tone-bar: #3b6fe8; }
+[data-tone="longterm"] { --tone-ink: #52525b; --tone-bg: #f4f4f6; --tone-border: #d4d4dc; --tone-bar: #71717a; }
+
+.subcat-tag {
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 2px 7px;
+  border-radius: 6px;
+  font-size: 11px;
+  font-weight: 650;
+  color: var(--tone-ink, var(--ink-secondary));
+  background: var(--tone-bg, var(--bg-subtle));
+  border: 1px solid var(--tone-border, var(--border));
+  white-space: nowrap;
+}
+.subcat-tag::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: var(--tone-bar, currentColor);
+}
+
+.reminder-subgroup + .reminder-subgroup { border-top: 1px solid var(--border-strong); }
+.reminder-subgroup-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 14px;
+  background: color-mix(in srgb, var(--tone-bg, var(--bg-subtle)) 48%, #ffffff);
+  border-bottom: 1px solid var(--border);
+}
 
 .reminder-item {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
-  padding: 11px 14px;
+  padding: 10px 14px;
+  border-left: 3px solid var(--tone-bar, transparent);
+  background: color-mix(in srgb, var(--tone-bg, transparent) 16%, transparent);
+  transition: background-color 0.14s ease;
+}
+.reminder-item:hover {
+  background: color-mix(in srgb, var(--tone-bg, var(--bg-subtle)) 34%, transparent);
 }
 .reminder-item + .reminder-item { border-top: 1px solid var(--border); }
-.reminder-item[data-urgent="true"] { background: rgba(254, 244, 226, 0.45); }
+.reminder-item[data-urgent="true"] { background: rgba(254, 244, 226, 0.52); }
 .reminder-item-main { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .reminder-item-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .reminder-item-top strong { font-size: 13px; line-height: 1.45; }
