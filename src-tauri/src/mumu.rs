@@ -1,15 +1,20 @@
 use crate::automation_tools::{LaunchSettings, Tool};
+#[cfg(windows)]
+use crate::process_monitor::Process;
 use serde::Serialize;
 use serde_json::Value;
 #[cfg(windows)]
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
+    fs,
     path::{Path, PathBuf},
     process::Output,
-    sync::{LazyLock, Mutex},
+    sync::{Arc, LazyLock, Mutex},
     time::Duration,
 };
 use tauri::State;
+#[cfg(windows)]
+use tauri::{AppHandle, Manager};
 
 #[cfg(windows)]
 static STARTING_INSTANCES: LazyLock<Mutex<HashSet<u32>>> = LazyLock::new(Mutex::default);
@@ -44,7 +49,7 @@ impl Drop for StartingInstance<'_> {
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Instance {
     index: u32,
@@ -53,22 +58,228 @@ pub struct Instance {
     status: &'static str,
     adb: Option<String>,
     can_start: bool,
+    #[serde(skip)]
+    player_pid: Option<u32>,
+    #[serde(skip)]
+    headless_pid: Option<u32>,
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+pub(crate) struct InstanceMonitor {
+    snapshot: Mutex<Option<Installation>>,
+    query_lock: tokio::sync::Mutex<()>,
+}
+
+#[cfg(windows)]
+struct Installation {
+    selection: Option<PathBuf>,
+    manager: PathBuf,
+    instances: Vec<MonitoredInstance>,
+}
+
+#[cfg(windows)]
+struct MonitoredInstance {
+    row: Instance,
+    process: Option<(u32, Arc<Process>)>,
+}
+
+#[cfg(windows)]
+impl InstanceMonitor {
+    fn snapshot(&self) -> std::sync::MutexGuard<'_, Option<Installation>> {
+        self.snapshot
+            .lock()
+            .unwrap_or_else(|error| error.into_inner())
+    }
+
+    async fn refresh(&self, settings: &LaunchSettings) -> Result<(PathBuf, Vec<Instance>), String> {
+        let _query = self.query_lock.lock().await;
+        let selection = settings.path(Tool::Mumu).await?;
+        {
+            let mut snapshot = self.snapshot();
+            if snapshot
+                .as_ref()
+                .is_some_and(|current| current.selection != selection)
+            {
+                *snapshot = None;
+            }
+        }
+        let (manager, rows) = resolve_installation(selection.clone()).await?;
+        let rows = self.record(selection, &manager, rows);
+        Ok((manager, rows))
+    }
+
+    async fn refresh_manager(&self, manager: &Path) -> Result<Vec<Instance>, String> {
+        let _query = self.query_lock.lock().await;
+        let rows = query(manager).await?;
+        let selection = self
+            .snapshot()
+            .as_ref()
+            .filter(|current| current.manager == manager)
+            .map(|current| current.selection.clone());
+        if let Some(selection) = selection {
+            Ok(self.record(selection, manager, rows))
+        } else {
+            Ok(rows)
+        }
+    }
+
+    fn record(
+        &self,
+        selection: Option<PathBuf>,
+        manager: &Path,
+        rows: Vec<Instance>,
+    ) -> Vec<Instance> {
+        let mut pids = HashMap::new();
+        for row in &rows {
+            for pid in row.pids() {
+                *pids.entry(pid).or_insert(0) += 1;
+            }
+        }
+        let directory = manager.parent().unwrap_or(manager);
+        let root = match directory.file_name().and_then(|name| name.to_str()) {
+            Some(name)
+                if name.eq_ignore_ascii_case("nx_main") || name.eq_ignore_ascii_case("shell") =>
+            {
+                directory.parent().unwrap_or(directory)
+            }
+            _ => directory,
+        };
+        let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_owned());
+        let mut snapshot = self.snapshot();
+        let mut previous: HashMap<_, _> = snapshot
+            .take()
+            .filter(|current| current.manager == manager)
+            .into_iter()
+            .flat_map(|current| current.instances)
+            .filter_map(|instance| {
+                instance
+                    .process
+                    .map(|process| (instance.row.index, process))
+            })
+            .collect();
+        let instances: Vec<_> = rows
+            .into_iter()
+            .map(|row| {
+                // The VM is per instance. A shared player process cannot identify one instance.
+                let pid = row
+                    .headless_pid
+                    .or(row.player_pid)
+                    .filter(|pid| pids[pid] == 1);
+                let process = pid.and_then(|pid| {
+                    if let Some((_, process)) =
+                        previous.remove(&row.index).filter(|(old, _)| *old == pid)
+                    {
+                        return Some((pid, process));
+                    }
+                    let process = Process::open(pid)?;
+                    let path = fs::canonicalize(process.image_path()?).ok()?;
+                    path.ancestors()
+                        .any(|path| path.as_os_str().eq_ignore_ascii_case(root.as_os_str()))
+                        .then(|| (pid, process.watch()))
+                });
+                MonitoredInstance { row, process }
+            })
+            .collect();
+        let rows = instances.iter().map(MonitoredInstance::current).collect();
+        *snapshot = Some(Installation {
+            selection,
+            manager: manager.to_owned(),
+            instances,
+        });
+        rows
+    }
+
+    fn current(&self) -> Option<Vec<Instance>> {
+        Some(
+            self.snapshot()
+                .as_ref()?
+                .instances
+                .iter()
+                .map(MonitoredInstance::current)
+                .collect(),
+        )
+    }
+}
+
+#[cfg(windows)]
+impl Instance {
+    fn pids(&self) -> impl Iterator<Item = u32> {
+        [
+            self.headless_pid,
+            self.player_pid
+                .filter(|pid| Some(*pid) != self.headless_pid),
+        ]
+        .into_iter()
+        .flatten()
+    }
+}
+
+#[cfg(windows)]
+impl MonitoredInstance {
+    fn current(&self) -> Instance {
+        let mut row = self.row.clone();
+        if matches!(row.status, "running" | "starting")
+            && self
+                .process
+                .as_ref()
+                .is_some_and(|(_, process)| process.is_running() == Some(false))
+        {
+            row.status = "stopped";
+            row.adb = None;
+            // Enable launch once the manager confirms that it finished shutting down.
+            row.can_start = false;
+        }
+        row
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn monitor_instances(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let monitor = app.state::<InstanceMonitor>();
+        loop {
+            tokio::time::sleep(Duration::from_secs(5)).await;
+            let manager = monitor
+                .snapshot()
+                .as_ref()
+                .map(|current| current.manager.clone());
+            if let Some(manager) = manager {
+                let _ = monitor.refresh_manager(&manager).await;
+            }
+        }
+    });
 }
 
 #[tauri::command]
 pub async fn list_mumu_instances(
     settings: State<'_, LaunchSettings>,
+    app: tauri::AppHandle,
 ) -> Result<Vec<Instance>, String> {
     #[cfg(windows)]
     {
-        resolve_installation(settings.path(Tool::Mumu)?)
+        app.state::<InstanceMonitor>()
+            .refresh(&settings)
             .await
             .map(|(_, instances)| instances)
     }
     #[cfg(not(windows))]
     {
-        let _ = settings;
+        let _ = (settings, app);
         Err("当前 MuMu 查询支持 Windows。".into())
+    }
+}
+
+#[tauri::command]
+pub fn check_mumu_instance_processes(app: tauri::AppHandle) -> Option<Vec<Instance>> {
+    #[cfg(windows)]
+    {
+        app.state::<InstanceMonitor>().current()
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = app;
+        None
     }
 }
 
@@ -77,11 +288,13 @@ pub async fn start_mumu_instance(
     index: u32,
     name: String,
     settings: State<'_, LaunchSettings>,
+    app: tauri::AppHandle,
 ) -> Result<Instance, String> {
     #[cfg(windows)]
     {
         let _start = StartingInstance::acquire(&STARTING_INSTANCES, index)?;
-        let (manager, instances) = resolve_installation(settings.path(Tool::Mumu)?).await?;
+        let monitor = app.state::<InstanceMonitor>();
+        let (manager, instances) = monitor.refresh(&settings).await?;
         let instance = find_instance(instances, index)?;
         if instance.name != name {
             return Err("MuMu 实例已变化，请刷新列表后重试。".into());
@@ -93,13 +306,16 @@ pub async fn start_mumu_instance(
             _ => return Err("无法确认该实例已停止，请在 MuMu 中检查后刷新。".into()),
         }
 
-        tokio::time::timeout(Duration::from_secs(60), wait_for_android(&manager, index))
-            .await
-            .map_err(|_| "MuMu 未在 60 秒内完成启动，请刷新实例查看最新状态。")?
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            wait_for_android(&monitor, &manager, index),
+        )
+        .await
+        .map_err(|_| "MuMu 未在 60 秒内完成启动，请刷新实例查看最新状态。")?
     }
     #[cfg(not(windows))]
     {
-        let _ = (index, name, settings);
+        let _ = (index, name, settings, app);
         Err("当前 MuMu 启动支持 Windows。".into())
     }
 }
@@ -259,10 +475,15 @@ fn check_launch_reply(bytes: &[u8]) -> Result<(), String> {
 }
 
 #[cfg(windows)]
-async fn wait_for_android(path: &Path, index: u32) -> Result<Instance, String> {
+async fn wait_for_android(
+    monitor: &InstanceMonitor,
+    path: &Path,
+    index: u32,
+) -> Result<Instance, String> {
     loop {
         tokio::time::sleep(Duration::from_secs(2)).await;
-        let instances = query(path)
+        let instances = monitor
+            .refresh_manager(path)
             .await
             .map_err(|reason| format!("已发出启动请求。{reason}"))?;
         let instance = find_instance(instances, index)?;
@@ -335,6 +556,8 @@ fn parse_instances(bytes: &[u8]) -> Result<Vec<Instance>, String> {
             status,
             adb,
             can_start: process_started == Some(false) && android_started != Some(true),
+            player_pid: read_pid(&row["pid"]),
+            headless_pid: read_pid(&row["headless_pid"]),
         });
     }
     if has_rows && instances.is_empty() {
@@ -342,6 +565,12 @@ fn parse_instances(bytes: &[u8]) -> Result<Vec<Instance>, String> {
     }
     instances.sort_by_key(|instance| instance.index);
     Ok(instances)
+}
+
+fn read_pid(value: &Value) -> Option<u32> {
+    u32::try_from(read_code(value)?)
+        .ok()
+        .filter(|&pid| pid != 0)
 }
 
 #[cfg(test)]
@@ -361,6 +590,69 @@ mod tests {
         assert!(StartingInstance::acquire(&instances, 1).is_err());
         drop(second);
         assert!(StartingInstance::acquire(&instances, 1).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn reports_each_vm_exit_before_the_manager_refreshes() {
+        use std::{
+            env,
+            os::windows::process::CommandExt,
+            process::{Command, Stdio},
+        };
+
+        let installation = tempfile::tempdir().unwrap();
+        let executable = installation.path().join("MuMuVMMHeadless.exe");
+        let cmd = PathBuf::from(env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe");
+        fs::copy(cmd, &executable).unwrap();
+        let spawn = || {
+            Command::new(&executable)
+                .args(["/d", "/q", "/c", "set", "/p", "input="])
+                .stdin(Stdio::piped())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(0x08000000)
+                .spawn()
+                .unwrap()
+        };
+        let mut first = spawn();
+        let mut second = spawn();
+        let mut shared_shell = spawn();
+        let manager = installation.path().join("nx_main").join("MuMuManager.exe");
+        let mut reply = serde_json::json!({
+            "0": {"is_process_started": true, "is_android_started": true,
+                  "pid": shared_shell.id(), "headless_pid": first.id().to_string(),
+                  "adb_host_ip": "127.0.0.1", "adb_port": 1234},
+            "1": {"is_process_started": true, "is_android_started": true,
+                  "pid": shared_shell.id(), "headless_pid": second.id()},
+            "2": {"is_process_started": true, "is_android_started": false,
+                  "pid": shared_shell.id()}
+        });
+        let monitor = InstanceMonitor::default();
+        let record = |reply: &Value| {
+            monitor.record(
+                None,
+                &manager,
+                parse_instances(&serde_json::to_vec(reply).unwrap()).unwrap(),
+            )
+        };
+        let rows = record(&reply);
+        assert_eq!(rows[0].status, "running");
+        assert_eq!(rows[1].status, "running");
+
+        first.wait().unwrap();
+        shared_shell.wait().unwrap();
+        let rows = monitor.current().unwrap();
+        assert_eq!(rows[0].status, "stopped");
+        assert!(rows[0].adb.is_none());
+        assert!(!rows[0].can_start);
+        assert_eq!(rows[1].status, "running");
+        assert_eq!(rows[2].status, "starting");
+
+        reply["0"] = serde_json::json!({"is_process_started": false, "is_android_started": false});
+        assert!(record(&reply)[0].can_start);
+        second.wait().unwrap();
+        assert_eq!(monitor.current().unwrap()[1].status, "stopped");
     }
 
     #[test]

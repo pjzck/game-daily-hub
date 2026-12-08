@@ -95,7 +95,7 @@ mod windows {
         tool: Tool,
         settings: &LaunchSettings,
     ) -> Result<PcGameInstallation, String> {
-        let manual = settings.path(tool)?;
+        let manual = settings.path(tool).await?;
         tauri::async_runtime::spawn_blocking(move || pc_game_installation(tool, manual))
             .await
             .map_err(|_| "无法读取本机游戏安装。")?
@@ -126,12 +126,12 @@ mod windows {
                 status.available_update = update;
                 status.pre_download = pre_download;
             }
-            Err(error) => status.issue = Some(error.into()),
+            Err(error) => status.issue = Some(error),
         }
         status
     }
 
-    async fn fetch_branches(edition: &str) -> Result<GameBranches, &'static str> {
+    async fn fetch_branches(edition: &str) -> Result<GameBranches, String> {
         let (host, launcher, language) = if edition.ends_with("_global") {
             ("sg-hyp-api.hoyoverse.com", "VYTpXlbWo8", "en-us")
         } else {
@@ -143,7 +143,7 @@ mod windows {
             .redirect(reqwest::redirect::Policy::none())
             .timeout(Duration::from_secs(8))
             .build()
-            .map_err(|_| "无法初始化 HoYoPlay 连接。")?;
+            .map_err(|error| format!("无法初始化 HoYoPlay 连接（{error}）。"))?;
         let response = client
             .get(format!(
                 "https://{host}/hyp/hyp-connect/api/getGameBranches"
@@ -151,21 +151,25 @@ mod windows {
             .query(&[("launcher_id", launcher), ("language", language)])
             .send()
             .await
-            .and_then(reqwest::Response::error_for_status)
-            .map_err(|_| "暂时无法连接 HoYoPlay 检查更新。")?
+            .map_err(|error| crate::progress::describe_reqwest_error("HoYoPlay 更新接口", 8, &error))?;
+        let status = response.status();
+        if !status.is_success() {
+            return Err(crate::progress::describe_http_status("HoYoPlay 更新接口", status));
+        }
+        let response = response
             .json::<Response>()
             .await
-            .map_err(|_| NO_FORMAT)?;
+            .map_err(|error| format!("{NO_FORMAT}（{error}）"))?;
         if response.retcode != 0 {
-            return Err("HoYoPlay 暂时无法提供版本信息。");
+            return Err(format!("HoYoPlay 返回错误（retcode {}）。", response.retcode));
         }
         response
             .data
-            .ok_or(NO_FORMAT)?
+            .ok_or_else(|| NO_FORMAT.to_owned())?
             .game_branches
             .into_iter()
             .find(|branches| branches.game.biz == edition)
-            .ok_or("HoYoPlay 未返回这个区服的更新信息。")
+            .ok_or_else(|| format!("HoYoPlay 未返回区服「{edition}」的更新信息。"))
     }
 
     fn version(value: &str) -> Option<[u32; 4]> {
@@ -186,15 +190,15 @@ mod windows {
     fn compare(
         installed: [u32; 4],
         branches: GameBranches,
-    ) -> Result<AvailableVersions, &'static str> {
+    ) -> Result<AvailableVersions, String> {
         let main = branches
             .main
             .and_then(|branch| branch.tag)
-            .ok_or(NO_FORMAT)?;
-        let release = version(&main).ok_or(NO_FORMAT)?;
+            .ok_or_else(|| NO_FORMAT.to_owned())?;
+        let release = version(&main).ok_or_else(|| NO_FORMAT.to_owned())?;
         let pre_download = match branches.pre_download.and_then(|branch| branch.tag) {
             Some(tag) if !tag.is_empty() => {
-                let preview = version(&tag).ok_or(NO_FORMAT)?;
+                let preview = version(&tag).ok_or_else(|| NO_FORMAT.to_owned())?;
                 (preview > release.max(installed)).then_some(tag)
             }
             _ => None,

@@ -15,8 +15,10 @@ fn main() {
         "finish_miyoushe_login",
         "cancel_miyoushe_login",
         "list_mumu_instances",
+        "check_mumu_instance_processes",
         "start_mumu_instance",
         "list_automation_tools",
+        "check_launcher_processes",
         "launch_automation_tool",
         "choose_launch_path",
         "reset_launch_path",
@@ -28,6 +30,9 @@ fn main() {
         "sync_genshin_wishes",
         "sync_starrail_warps",
         "gacha_page",
+        "list_ledger_entries",
+        "save_ledger_entry",
+        "delete_ledger_entry",
     ];
     tauri_build::try_build(
         tauri_build::Attributes::new()

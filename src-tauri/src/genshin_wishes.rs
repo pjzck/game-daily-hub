@@ -2,6 +2,7 @@ use crate::{
     accounts::{Credentials, Role, now},
     community::{cookie, read_data, response, retcode, sensitive, text, valid_cookie_value},
     gacha::{self, Pull},
+    progress::{ProgressSink, emit},
 };
 use percent_encoding::percent_decode_str;
 use reqwest::{Client, header::COOKIE};
@@ -40,12 +41,13 @@ async fn authorize(
     let nonce = Uuid::new_v4().simple().to_string();
     let nonce = &nonce[..6];
     let digest = md5::compute(format!(
-        "salt=d9200c846b10886e8c874fc33c8f308b&t={timestamp}&r={nonce}"
+        "salt={}&t={timestamp}&r={nonce}",
+        crate::community::LK2_SALT
     ));
     let mut request = client.post(AUTH_URL)
         .header(COOKIE, sensitive(&format!("stoken={stoken}; mid={mid}"))?)
         .header("referer", "https://webstatic.mihoyo.com/")
-        .header("x-rpc-app_version", "2.109.0")
+        .header("x-rpc-app_version", crate::community::BBS_VERSION)
         .header("x-rpc-client_type", "5")
         .header("x-requested-with", "com.mihoyo.hyperion")
         .header("ds", format!("{timestamp},{nonce},{digest:x}"))
@@ -110,13 +112,22 @@ pub(crate) async fn fetch(
     client: &Client,
     role: &Role,
     credentials: &Credentials,
+    progress: &ProgressSink,
 ) -> Result<Vec<Pull>, String> {
+    let total = POOLS.len();
+    emit(progress, 0, total, "正在获取祈愿授权");
     let permission = authorize(client, role, credentials).await?;
     let mut pulls = Vec::new();
-    for (pool, label) in POOLS {
+    for (pool_idx, (pool, label)) in POOLS.into_iter().enumerate() {
         let mut cursor = 0u64;
         let mut page = 1;
         loop {
+            emit(
+                progress,
+                pool_idx,
+                total,
+                format!("{label} · 第 {page} 页（已读 {} 条）", pulls.len()),
+            );
             tokio::time::sleep(Duration::from_millis(400)).await;
             let results = history_page(client, role, &permission, pool, &cursor.to_string(), page)
                 .await
@@ -137,6 +148,12 @@ pub(crate) async fn fetch(
             }
             page += 1;
         }
+        emit(
+            progress,
+            pool_idx + 1,
+            total,
+            format!("已完成 {label}（累计 {} 条）", pulls.len()),
+        );
     }
     Ok(pulls)
 }

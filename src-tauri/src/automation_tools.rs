@@ -1,12 +1,12 @@
+use crate::storage::Database;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
-    fs,
-    io::{ErrorKind, Write},
     path::{Path, PathBuf},
-    sync::Mutex,
 };
 use tauri::{State, WebviewWindow};
+
+pub(crate) mod storage;
 
 #[derive(Clone, Copy, Ord, PartialOrd, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -52,94 +52,82 @@ impl Tool {
 }
 
 pub struct LaunchSettings {
-    file: PathBuf,
-    access: Mutex<()>,
+    database: Database,
 }
 
 impl LaunchSettings {
-    pub fn new(directory: &Path) -> Self {
-        Self {
-            file: directory.join("launchers.json"),
-            access: Mutex::new(()),
+    pub(crate) fn new(database: Database) -> Self {
+        Self { database }
+    }
+
+    async fn paths(&self) -> Result<BTreeMap<Tool, PathBuf>, String> {
+        self.database
+            .run(|connection| storage::paths(connection))
+            .await
+    }
+
+    pub(crate) async fn path(&self, tool: Tool) -> Result<Option<PathBuf>, String> {
+        self.database
+            .run(move |connection| storage::path(connection, tool))
+            .await
+    }
+
+    async fn set(&self, tool: Tool, path: Option<PathBuf>) -> Result<(), String> {
+        if path.as_deref().is_some_and(|path| !tool.valid_path(path)) {
+            let expected = if tool == Tool::Genshin {
+                "YuanShen.exe 或 GenshinImpact.exe"
+            } else {
+                tool.executable()
+            };
+            return Err(format!("请选择 {expected}。"));
         }
-    }
-
-    fn load(&self) -> Result<BTreeMap<Tool, PathBuf>, String> {
-        match fs::read(&self.file) {
-            Ok(bytes) => {
-                serde_json::from_slice(&bytes).map_err(|_| "本地启动路径配置无法读取。".into())
-            }
-            Err(error) if error.kind() == ErrorKind::NotFound => Ok(BTreeMap::new()),
-            Err(_) => Err("无法访问本地启动路径配置。".into()),
-        }
-    }
-
-    fn paths(&self) -> Result<BTreeMap<Tool, PathBuf>, String> {
-        let _access = self.access.lock().map_err(|_| "无法读取启动路径配置。")?;
-        self.load()
-    }
-
-    pub(crate) fn path(&self, tool: Tool) -> Result<Option<PathBuf>, String> {
-        Ok(self.paths()?.remove(&tool))
-    }
-
-    fn set(&self, tool: Tool, path: Option<PathBuf>) -> Result<(), String> {
-        let _access = self.access.lock().map_err(|_| "无法保存启动路径配置。")?;
-        let mut paths = self.load()?;
-        if let Some(path) = path {
-            if !tool.valid_path(&path) {
-                let expected = if tool == Tool::Genshin {
-                    "YuanShen.exe 或 GenshinImpact.exe"
-                } else {
-                    tool.executable()
-                };
-                return Err(format!("请选择 {expected}。"));
-            }
-            paths.insert(tool, path);
-        } else if paths.remove(&tool).is_none() {
-            return Ok(());
-        }
-        let directory = self.file.parent().ok_or("启动路径配置目录无效。")?;
-        let error = "无法保存本地启动路径配置。";
-        fs::create_dir_all(directory).map_err(|_| error)?;
-        let mut temp = tempfile::NamedTempFile::new_in(directory).map_err(|_| error)?;
-        serde_json::to_writer(&mut temp, &paths).map_err(|_| error)?;
-        temp.flush().map_err(|_| error)?;
-        temp.as_file().sync_all().map_err(|_| error)?;
-        temp.persist(&self.file).map_err(|_| error)?;
-        Ok(())
+        self.database
+            .run(move |connection| storage::set(connection, tool, path.as_deref()))
+            .await
     }
 }
 
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+    use std::fs;
 
     #[test]
     fn overrides_survive_reopen_and_can_be_reset_independently() {
-        let temp = tempfile::tempdir().unwrap();
-        let directory = temp.path().join("settings");
-        let game = temp.path().join("YuanShen.exe");
-        let manager = temp.path().join("MuMuManager.exe");
-        let launcher = temp.path().join("launcher.exe");
-        for path in [&game, &manager, &launcher] {
-            fs::write(path, []).unwrap();
-        }
-        let settings = LaunchSettings::new(&directory);
-        assert!(settings.path(Tool::Genshin).unwrap().is_none());
-        settings.set(Tool::Genshin, Some(game.clone())).unwrap();
-        assert!(settings.set(Tool::Genshin, Some(launcher)).is_err());
-        settings.set(Tool::Mumu, Some(manager.clone())).unwrap();
-        let settings = LaunchSettings::new(&directory);
-        assert_eq!(settings.path(Tool::Genshin).unwrap(), Some(game));
-        assert_eq!(settings.path(Tool::Mumu).unwrap(), Some(manager.clone()));
-        settings.set(Tool::Genshin, None).unwrap();
-        assert!(settings.path(Tool::Genshin).unwrap().is_none());
-        assert_eq!(settings.path(Tool::Mumu).unwrap(), Some(manager));
+        tauri::async_runtime::block_on(async {
+            let temp = tempfile::tempdir().unwrap();
+            let directory = temp.path().join("settings");
+            let game = temp.path().join("YuanShen.exe");
+            let manager = temp.path().join("MuMuManager.exe");
+            let launcher = temp.path().join("launcher.exe");
+            for path in [&game, &manager, &launcher] {
+                fs::write(path, []).unwrap();
+            }
+            let settings = LaunchSettings::new(crate::storage::open(&directory).unwrap());
+            assert!(settings.path(Tool::Genshin).await.unwrap().is_none());
+            settings
+                .set(Tool::Genshin, Some(game.clone()))
+                .await
+                .unwrap();
+            assert!(settings.set(Tool::Genshin, Some(launcher)).await.is_err());
+            settings
+                .set(Tool::Mumu, Some(manager.clone()))
+                .await
+                .unwrap();
+            let settings = LaunchSettings::new(crate::storage::open(&directory).unwrap());
+            assert_eq!(settings.path(Tool::Genshin).await.unwrap(), Some(game));
+            assert_eq!(
+                settings.path(Tool::Mumu).await.unwrap(),
+                Some(manager.clone())
+            );
+            settings.set(Tool::Genshin, None).await.unwrap();
+            assert!(settings.path(Tool::Genshin).await.unwrap().is_none());
+            assert_eq!(settings.path(Tool::Mumu).await.unwrap(), Some(manager));
+        });
     }
 }
 
-#[derive(Serialize)]
+#[derive(Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Status {
     Ready,
@@ -156,6 +144,13 @@ pub struct ToolStatus {
 }
 
 #[derive(Serialize)]
+pub struct LauncherProcessStatus {
+    tool: Tool,
+    path: PathBuf,
+    status: Status,
+}
+
+#[derive(Serialize)]
 #[serde(rename_all = "lowercase")]
 enum Source {
     Manual,
@@ -169,7 +164,7 @@ pub async fn list_automation_tools(
 ) -> Result<Vec<ToolStatus>, String> {
     #[cfg(windows)]
     {
-        let paths = settings.paths()?;
+        let paths = settings.paths().await?;
         tauri::async_runtime::spawn_blocking(move || windows_launcher::list(&paths))
             .await
             .map_err(|_| "无法读取本机辅助工具。".into())
@@ -182,13 +177,30 @@ pub async fn list_automation_tools(
 }
 
 #[tauri::command]
+pub async fn check_launcher_processes(
+    paths: BTreeMap<Tool, PathBuf>,
+) -> Result<Vec<LauncherProcessStatus>, String> {
+    #[cfg(windows)]
+    {
+        tauri::async_runtime::spawn_blocking(move || windows_launcher::process_statuses(paths))
+            .await
+            .map_err(|_| "无法读取本机程序进程。")?
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = paths;
+        Err("本机程序进程检测支持 Windows。".into())
+    }
+}
+
+#[tauri::command]
 pub async fn launch_automation_tool(
     tool: Tool,
     settings: State<'_, LaunchSettings>,
 ) -> Result<ToolStatus, String> {
     #[cfg(windows)]
     {
-        let path = settings.path(tool)?;
+        let path = settings.path(tool).await?;
         tauri::async_runtime::spawn_blocking(move || windows_launcher::launch(tool, path))
             .await
             .map_err(|_| "无法启动辅助工具。")?
@@ -214,7 +226,7 @@ pub async fn choose_launch_path(
                 .await
                 .map_err(|_| "文件选择已中断。")??;
         let Some(path) = path else { return Ok(None) };
-        settings.set(tool, Some(path.clone()))?;
+        settings.set(tool, Some(path.clone())).await?;
         refresh_tool(tool, Some(path)).await.map(Some)
     }
     #[cfg(not(windows))]
@@ -231,7 +243,7 @@ pub async fn reset_launch_path(
 ) -> Result<ToolStatus, String> {
     #[cfg(windows)]
     {
-        settings.set(tool, None)?;
+        settings.set(tool, None).await?;
         refresh_tool(tool, None).await
     }
     #[cfg(not(windows))]
@@ -250,36 +262,24 @@ async fn refresh_tool(tool: Tool, path: Option<PathBuf>) -> Result<ToolStatus, S
 
 #[cfg(windows)]
 pub(crate) mod windows_launcher {
-    use super::{Source, Status, Tool, ToolStatus};
+    use super::{LauncherProcessStatus, Source, Status, Tool, ToolStatus};
+    use crate::process_monitor::{Process, matching_pids};
     use std::{
         collections::BTreeMap,
         env,
         ffi::OsString,
         fs,
-        os::windows::{
-            ffi::{OsStrExt, OsStringExt},
-            io::{FromRawHandle, OwnedHandle},
-        },
+        os::windows::ffi::{OsStrExt, OsStringExt},
         path::{Path, PathBuf},
         process::Command,
-        sync::Mutex,
+        sync::{Arc, Mutex},
     };
     use windows::{
         Win32::{
-            Foundation::{ERROR_CANCELLED, HANDLE, HWND, RPC_E_CHANGED_MODE},
-            System::{
-                Com::{
-                    CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance,
-                    CoInitializeEx, CoTaskMemFree, CoUninitialize, IPersistFile, STGM_READ,
-                },
-                Diagnostics::ToolHelp::{
-                    CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW,
-                    TH32CS_SNAPPROCESS,
-                },
-                Threading::{
-                    OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
-                    QueryFullProcessImageNameW,
-                },
+            Foundation::{ERROR_CANCELLED, HWND, RPC_E_CHANGED_MODE},
+            System::Com::{
+                CLSCTX_INPROC_SERVER, COINIT_APARTMENTTHREADED, CoCreateInstance, CoInitializeEx,
+                CoTaskMemFree, CoUninitialize, IPersistFile, STGM_READ,
             },
             UI::Shell::{
                 Common::COMDLG_FILTERSPEC, FOLDERID_CommonPrograms, FOLDERID_Desktop,
@@ -289,7 +289,7 @@ pub(crate) mod windows_launcher {
                 ShellExecuteExW, ShellLink,
             },
         },
-        core::{GUID, Interface, PCWSTR, PWSTR, w},
+        core::{GUID, Interface, PCWSTR, w},
     };
 
     const TOOLS: [Tool; 5] = [
@@ -301,6 +301,12 @@ pub(crate) mod windows_launcher {
     ];
     static LAUNCHING: Mutex<()> = Mutex::new(());
     static PICKING: Mutex<()> = Mutex::new(());
+    static LAUNCHER_PROCESSES: Mutex<BTreeMap<Tool, LauncherProcess>> = Mutex::new(BTreeMap::new());
+
+    struct LauncherProcess {
+        path: PathBuf,
+        process: Arc<Process>,
+    }
 
     pub(crate) struct PcGameInstallation {
         pub executable: PathBuf,
@@ -315,29 +321,46 @@ pub(crate) mod windows_launcher {
     }
 
     pub(super) fn list(paths: &BTreeMap<Tool, PathBuf>) -> Vec<ToolStatus> {
-        let running = running_paths();
-        TOOLS
+        let mut rows: Vec<_> = TOOLS
             .into_iter()
-            .map(|tool| status(tool, paths.get(&tool).cloned(), &running))
-            .collect()
+            .map(|tool| status(tool, paths.get(&tool).cloned()))
+            .collect();
+        detect_processes(&mut rows);
+        rows
     }
 
     pub(super) fn inspect(tool: Tool, path: Option<PathBuf>) -> ToolStatus {
-        status(tool, path, &running_paths())
+        let mut row = status(tool, path);
+        detect_processes(std::slice::from_mut(&mut row));
+        row
     }
 
-    fn status(tool: Tool, manual: Option<PathBuf>, running: &[PathBuf]) -> ToolStatus {
+    fn status(tool: Tool, manual: Option<PathBuf>) -> ToolStatus {
         let (path, source) = find_executable(tool, manual);
-        let status = match path.as_deref().filter(|path| tool.valid_path(path)) {
-            Some(path) if tool != Tool::Mumu && is_running(path, running) => Status::Running,
-            Some(_) => Status::Ready,
-            None => Status::Missing,
+        let status = if path.as_deref().is_some_and(|path| tool.valid_path(path)) {
+            Status::Ready
+        } else {
+            Status::Missing
         };
         ToolStatus {
             tool,
             status,
             path,
             source,
+        }
+    }
+
+    fn detect_processes(rows: &mut [ToolStatus]) {
+        let paths = rows
+            .iter()
+            .filter_map(|row| Some((row.tool, row.path.clone()?)))
+            .collect();
+        if let Ok(processes) = process_statuses(paths) {
+            for process in processes {
+                if let Some(row) = rows.iter_mut().find(|row| row.tool == process.tool) {
+                    row.status = process.status;
+                }
+            }
         }
     }
 
@@ -353,15 +376,28 @@ pub(crate) mod windows_launcher {
             )
         })?;
         let _guard = LAUNCHING.lock().unwrap_or_else(|error| error.into_inner());
-        if !is_running(&path, &running_paths()) {
+        let running = process_statuses(BTreeMap::from([(tool, path.clone())]))?
+            .iter()
+            .any(|row| row.status == Status::Running);
+        if !running {
             if matches!(tool, Tool::Genshin | Tool::Starrail) {
                 open_executable(&path, "游戏")?;
             } else {
                 let directory = path.parent().ok_or("安装目录无效。")?;
-                Command::new(&path)
+                let child = Command::new(&path)
                     .current_dir(directory)
                     .spawn()
                     .map_err(|error| format!("无法打开 {}（{}）。", tool.executable(), error))?;
+                LAUNCHER_PROCESSES
+                    .lock()
+                    .map_err(|_| "无法读取本机程序进程。")?
+                    .insert(
+                        tool,
+                        LauncherProcess {
+                            path: path.clone(),
+                            process: Process::from(child).watch(),
+                        },
+                    );
             }
         }
         Ok(ToolStatus {
@@ -656,55 +692,81 @@ pub(crate) mod windows_launcher {
         PathBuf::from(OsString::from_wide(&buffer[..end]))
     }
 
-    fn running_paths() -> Vec<PathBuf> {
-        let mut paths = Vec::new();
-        let Ok(snapshot) = (unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) }) else {
-            return paths;
-        };
-        let _handle = unsafe { OwnedHandle::from_raw_handle(snapshot.0) };
-        let mut entry = PROCESSENTRY32W {
-            dwSize: size_of::<PROCESSENTRY32W>() as u32,
-            ..Default::default()
-        };
-        let mut result = unsafe { Process32FirstW(snapshot, &mut entry) };
-        while result.is_ok() {
-            let executable = path_from_buffer(&entry.szExeFile);
-            if TOOLS
-                .iter()
-                .any(|tool| *tool != Tool::Mumu && tool.matches(&executable))
-                && let Some(path) = process_path(entry.th32ProcessID)
-            {
-                paths.push(path);
+    pub(super) fn process_statuses(
+        paths: BTreeMap<Tool, PathBuf>,
+    ) -> Result<Vec<LauncherProcessStatus>, String> {
+        let mut rows: Vec<_> = paths
+            .into_iter()
+            .filter(|(tool, _)| *tool != Tool::Mumu)
+            .map(|(tool, path)| LauncherProcessStatus {
+                status: if tool.valid_path(&path) {
+                    Status::Ready
+                } else {
+                    Status::Missing
+                },
+                tool,
+                path,
+            })
+            .collect();
+        let mut tracked = LAUNCHER_PROCESSES
+            .lock()
+            .map_err(|_| "无法读取本机程序进程。")?;
+        tracked.retain(|tool, process| {
+            rows.iter()
+                .find(|row| row.tool == *tool)
+                .is_none_or(|row| row.status == Status::Ready && row.path == process.path)
+                && process.process.is_running() == Some(true)
+        });
+        for row in &mut rows {
+            if tracked.contains_key(&row.tool) {
+                row.status = Status::Running;
             }
-            result = unsafe { Process32NextW(snapshot, &mut entry) };
         }
-        paths
+
+        let undiscovered: Vec<_> = rows
+            .iter()
+            .filter(|row| row.status == Status::Ready)
+            .map(|row| row.tool)
+            .collect();
+        if undiscovered.is_empty() {
+            return Ok(rows);
+        }
+        for pid in process_ids(&undiscovered).map_err(|_| "无法读取 Windows 进程列表。")? {
+            let Some(process) = Process::open(pid) else {
+                continue;
+            };
+            let Some(path) = process.image_path() else {
+                continue;
+            };
+            let Some(row) = rows
+                .iter_mut()
+                .find(|row| row.status == Status::Ready && same_path(&row.path, &path))
+            else {
+                continue;
+            };
+            let running = process.is_running();
+            if running == Some(false) {
+                continue;
+            }
+            if running == Some(true) {
+                tracked.insert(
+                    row.tool,
+                    LauncherProcess {
+                        path: row.path.clone(),
+                        process: process.watch(),
+                    },
+                );
+            }
+            row.status = Status::Running;
+        }
+        Ok(rows)
     }
 
-    fn process_path(pid: u32) -> Option<PathBuf> {
-        let mut buffer = vec![0; 32_768];
-        let mut len = buffer.len() as u32;
-        unsafe {
-            let HANDLE(raw) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
-            let _handle = OwnedHandle::from_raw_handle(raw);
-            QueryFullProcessImageNameW(
-                HANDLE(raw),
-                PROCESS_NAME_FORMAT(0),
-                PWSTR(buffer.as_mut_ptr()),
-                &mut len,
-            )
-            .ok()?;
-        }
-        Some(path_from_buffer(&buffer[..len as usize]))
-    }
-
-    fn is_running(path: &Path, running: &[PathBuf]) -> bool {
-        // Resolve junctions and consistently compare Win32 paths, which normally
-        // differ only in casing across Shell Link and process metadata.
-        let path = fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-        running.iter().any(|candidate| {
-            let candidate = fs::canonicalize(candidate).unwrap_or_else(|_| candidate.clone());
-            candidate.as_os_str().eq_ignore_ascii_case(path.as_os_str())
+    fn process_ids(tools: &[Tool]) -> windows::core::Result<Vec<u32>> {
+        matching_pids(|name| {
+            tools
+                .iter()
+                .any(|tool| *tool != Tool::Mumu && tool.matches(Path::new(name)))
         })
     }
 
@@ -712,5 +774,61 @@ pub(crate) mod windows_launcher {
         let left = fs::canonicalize(left).unwrap_or_else(|_| left.to_owned());
         let right = fs::canonicalize(right).unwrap_or_else(|_| right.to_owned());
         left.as_os_str().eq_ignore_ascii_case(right.as_os_str())
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use std::{os::windows::process::CommandExt, process::Stdio};
+        use windows::Win32::System::Threading::CREATE_NO_WINDOW;
+
+        #[test]
+        fn detects_each_launcher_exiting_independently() {
+            let directory = tempfile::tempdir().unwrap();
+            let cmd = PathBuf::from(env::var_os("SystemRoot").unwrap()).join(r"System32\cmd.exe");
+            let mut paths = BTreeMap::new();
+            let start = |tool: Tool, paths: &mut BTreeMap<_, _>| {
+                let path = directory.path().join(tool.executable());
+                fs::copy(&cmd, &path).unwrap();
+                let child = Command::new(&path)
+                    .args(["/d", "/q", "/c", "set", "/p", "input="])
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .creation_flags(CREATE_NO_WINDOW.0)
+                    .spawn()
+                    .unwrap();
+                paths.insert(tool, path);
+                child
+            };
+            let children = [Tool::Maa, Tool::M9a, Tool::Genshin, Tool::Starrail]
+                .map(|tool| (tool, start(tool, &mut paths)));
+            let mut expected: BTreeMap<_, _> =
+                paths.keys().map(|tool| (*tool, Status::Running)).collect();
+            let check = |expected: &BTreeMap<Tool, Status>| {
+                let rows = process_statuses(paths.clone()).unwrap();
+                assert_eq!(rows.len(), expected.len());
+                for row in rows {
+                    assert!(
+                        row.status == expected[&row.tool],
+                        "{}",
+                        row.tool.executable()
+                    );
+                }
+            };
+            check(&expected);
+            {
+                let tracked = LAUNCHER_PROCESSES.lock().unwrap();
+                assert!(paths.keys().all(|tool| tracked.contains_key(tool)));
+            }
+
+            for (tool, mut child) in children {
+                // Child::wait closes the piped stdin so the placeholder exits.
+                child.wait().unwrap();
+                expected.insert(tool, Status::Ready);
+                check(&expected);
+                assert!(!LAUNCHER_PROCESSES.lock().unwrap().contains_key(&tool));
+            }
+        }
     }
 }

@@ -1,12 +1,13 @@
 use crate::{
     accounts::{AccountStore, Credentials, Game, Role, now},
     community::{self, number, text},
+    progress::{Progress, ProgressSink, channel_sink, emit},
 };
 use reqwest::{Client, RequestBuilder, header::COOKIE};
 use serde::Serialize;
 use serde_json::{Value, json};
 use std::collections::HashSet;
-use tauri::State;
+use tauri::{State, ipc::Channel};
 use uuid::Uuid;
 
 const GENSHIN_LIST: &str =
@@ -50,10 +51,12 @@ struct LeveledItem {
 #[tauri::command]
 pub async fn get_characters(
     id: Uuid,
+    on_progress: Channel<Progress>,
     store: State<'_, AccountStore>,
 ) -> Result<CharacterRoster, String> {
+    let sink = channel_sink(on_progress);
     let (role, credentials) = store.linked_session(id).await?;
-    fetch_roster(&store.client, &credentials, &role).await
+    fetch_roster(&store.client, &credentials, &role, &sink).await
 }
 
 #[tauri::command]
@@ -113,9 +116,11 @@ async fn fetch_roster(
     client: &Client,
     credentials: &Credentials,
     role: &Role,
+    progress: &ProgressSink,
 ) -> Result<CharacterRoster, String> {
     let mut characters = Vec::new();
     let mut seen = HashSet::new();
+    emit(progress, 0, 0, "正在读取角色列表 第 1 页");
     for page in 1..=20 {
         let request = match role.game {
             Game::Genshin => {
@@ -147,7 +152,18 @@ async fn fetch_roster(
             characters.push(character);
         }
 
-        let complete = match number(&data["total"]) {
+        let known_total = number(&data["total"]);
+        let total_pages = known_total
+            .map(|total| (total as usize).div_ceil(PAGE_SIZE).max(page))
+            .unwrap_or(0);
+        emit(
+            progress,
+            page,
+            total_pages,
+            format!("第 {page} 页 · 已读取 {} 名角色", characters.len()),
+        );
+
+        let complete = match known_total {
             Some(total) => {
                 if characters.len() as u64 > total
                     || (rows.is_empty() && (characters.len() as u64) < total)

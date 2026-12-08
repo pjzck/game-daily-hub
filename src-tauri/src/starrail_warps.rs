@@ -2,6 +2,7 @@ use crate::{
     accounts::Game,
     community::{response, retcode, valid_cookie_value},
     gacha::{self, Pull},
+    progress::{ProgressSink, emit},
 };
 use reqwest::{Client, Url};
 use serde_json::Value;
@@ -252,11 +253,19 @@ pub(crate) async fn fetch(
     client: &Client,
     history: &History,
     uid: &str,
+    progress: &ProgressSink,
 ) -> Result<Vec<Pull>, String> {
+    let total = POOLS.len();
     let mut pulls = Vec::new();
-    for (pool, label, endpoint) in POOLS {
+    for (pool_idx, (pool, label, endpoint)) in POOLS.into_iter().enumerate() {
         let mut cursor = 0;
         for index in 1.. {
+            emit(
+                progress,
+                pool_idx,
+                total,
+                format!("{label} · 第 {index} 页（已读 {} 条）", pulls.len()),
+            );
             tokio::time::sleep(Duration::from_millis(400)).await;
             let result = page(client, history, endpoint, pool, index, cursor)
                 .await
@@ -278,6 +287,12 @@ pub(crate) async fn fetch(
                 break;
             }
         }
+        emit(
+            progress,
+            pool_idx + 1,
+            total,
+            format!("已完成 {label}（累计 {} 条）", pulls.len()),
+        );
     }
     Ok(pulls)
 }

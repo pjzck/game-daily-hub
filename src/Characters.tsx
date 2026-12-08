@@ -3,6 +3,7 @@ import { RefreshCw, Search } from "lucide-react";
 import { useEffect, useState } from "react";
 import { Modal } from "./Accounts";
 import { dateTime, errorMessage, games, type Account } from "./model";
+import { createProgressChannel, formatProgressLabel, InlineProgress, type Progress } from "./progress";
 
 interface LeveledItem {
   name: string;
@@ -94,6 +95,7 @@ function CharacterPanel({ accountId, character, starrail }: {
 export function CharactersDialog({ account, close }: { account: Account; close: () => void }) {
   const [result, setResult] = useState<{ roster: Roster; revision: number }>();
   const [loading, setLoading] = useState(true);
+  const [progress, setProgress] = useState<Progress | null>(null);
   const [error, setError] = useState("");
   const [revision, setRevision] = useState(0);
   const [query, setQuery] = useState("");
@@ -104,10 +106,12 @@ export function CharactersDialog({ account, close }: { account: Account; close: 
 
   useEffect(() => {
     let active = true;
-    void invoke<Roster>("get_characters", { id })
+    setProgress(null);
+    const onProgress = createProgressChannel(value => { if (active) setProgress(value); });
+    void invoke<Roster>("get_characters", { id, onProgress })
       .then(roster => { if (active) setResult({ roster, revision }); })
       .catch(reason => { if (active) setError(errorMessage(reason)); })
-      .finally(() => { if (active) setLoading(false); });
+      .finally(() => { if (active) { setLoading(false); setProgress(null); } });
     return () => { active = false; };
   }, [id, revision]);
 
@@ -122,13 +126,16 @@ export function CharactersDialog({ account, close }: { account: Account; close: 
         <p className="small muted">{games[role.game].name} · {[role.serverName, `UID ${role.uid}`].filter(Boolean).join(" · ")}</p>
         {roster && <p className="small muted">{roster.characters.length} 名角色 · {dateTime.format(roster.fetchedAt * 1000)} 更新</p>}
       </div>
-      <button type="button" className="button secondary" disabled={loading} onClick={() => {
+      <button type="button" className="button secondary tabular" disabled={loading} onClick={() => {
         setLoading(true);
+        setProgress(null);
         setError("");
         setRevision(value => value + 1);
-      }}><RefreshCw size={15} className={loading ? "spin" : undefined} />{loading ? "刷新中…" : "刷新角色"}</button>
+      }}><RefreshCw size={15} className={loading ? "spin" : undefined} />
+        {loading ? formatProgressLabel(progress, "刷新中…", "刷新中") : "刷新角色"}
+      </button>
     </div>
-    {loading && <p className="small muted" role="status">正在读取当前账号的角色…</p>}
+    {loading && <InlineProgress progress={progress} fallback="正在读取当前账号的角色…" />}
     {error && <p className="notice error" role="alert">{error}</p>}
     {roster && roster.characters.length === 0 && <p className="notice">该账号暂无角色。</p>}
     {roster && roster.characters.length > 0 && <div className="characters-layout" aria-busy={loading}>
